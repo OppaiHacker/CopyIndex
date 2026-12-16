@@ -1,0 +1,27 @@
+# Push a tag vX.Y.Z (matching Cargo.toml version) -> build, test, installer, GitHub release.
+name: release
+on:
+  push:
+    tags: ['v*']
+permissions:
+  contents: write
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: cargo test --release
+      - run: cargo build --release
+      - name: Installer
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (!(Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DMyVersion=$($env:GITHUB_REF_NAME.TrimStart('v'))" installer\copyindex.iss
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          Copy-Item target\release\copyindex.exe, target\release\copyindex-gui.exe dist\
+      - name: Release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create $env:GITHUB_REF_NAME dist\CopyIndex-setup.exe dist\copyindex.exe dist\copyindex-gui.exe --title $env:GITHUB_REF_NAME --generate-notes

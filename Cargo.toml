@@ -1,0 +1,17 @@
+[package]
+name = "copyindex"
+version = "0.3.0"
+edition = "2024"
+
+[dependencies]
+blake3 = "1.8.9"
+eframe = "0.38.0"
+fs4 = "1.1.1"
+percent-encoding = "2.3.2"
+rfd = "0.18.0"
+ssh2 = "0.9.7"
+suppaftp = "13.1.0"
+url = "2.5.9"
+
+[build-dependencies]
+winresource = "0.1.34"

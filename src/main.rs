@@ -1,11 +1,13 @@
 // CLI: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify]
-use copyindex::{Phase, Progress, dest::Target, human};
+//      copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
+use copyindex::{Phase, Progress, dest::Target, human, log, st};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 const USAGE: &str = "CopyIndex: indexed file copy with BLAKE3 verification
 
 Usage: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify]
+       copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 
 DEST:
   D:\\backup                       disk, partition or USB drive
@@ -13,18 +15,22 @@ DEST:
   sftp://user:pass@host:22/path    SSH (no password: ssh-agent; key: ?key=C:\\id_ed25519)
   ftp://user:pass@host/path        FTP
 
--j N         parallel transfers (default 4)
---no-verify  skip verification after copying";
+-j N         parallel transfers (default: automatic from CPU cores and RAM)
+--no-verify  skip verification after copying
+--verify     check an earlier copy again against the hashes in its log folder
+
+Every run writes a log folder (summary, index, BLAKE3 hashes, problems) to Desktop\\CopyIndex.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![];
-    let (mut threads, mut verify) = (4usize, true);
+    let (mut threads, mut verify, mut again) = (0usize, true, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-j" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("-j needs a number")),
             "--no-verify" => verify = false,
+            "--verify" => again = true,
             "-h" | "--help" => die(USAGE),
             _ => pos.push(a.clone()),
         }
@@ -32,10 +38,18 @@ fn main() {
     let Some((dst, srcs)) = pos.split_last().filter(|(_, s)| !s.is_empty()) else { die(USAGE) };
     let srcs: Vec<std::path::PathBuf> = srcs.iter().map(Into::into).collect();
     let target = Target::parse(dst).unwrap_or_else(|e| die(&format!("invalid destination: {e}")));
+    let from: Vec<String> = srcs.iter().map(|s| s.display().to_string()).collect();
+    let old = again.then(|| {
+        let [dir] = &srcs[..] else { die("--verify takes one log folder") };
+        log::load(dir).unwrap_or_else(|e| die(&format!("cannot read {}: {e}", dir.join("index.tsv").display())))
+    });
 
     let p = Progress::default();
     let res = std::thread::scope(|s| {
-        let job = s.spawn(|| copyindex::run(&srcs, &target, threads, verify, &p));
+        let job = s.spawn(|| match old {
+            Some((files, hashes, _)) => copyindex::reverify(files, hashes, &target, threads, &p),
+            None => copyindex::run(&srcs, &target, threads, verify, &p),
+        });
         while !job.is_finished() {
             std::thread::sleep(Duration::from_millis(250));
             let (b, t, f, ft) = (p.bytes.load(Relaxed), p.total.load(Relaxed), p.files.load(Relaxed), p.file_total.load(Relaxed));
@@ -51,25 +65,39 @@ fn main() {
         job.join().unwrap()
     });
 
-    match res {
-        Err(e) => die(&format!("ERROR: {e}")),
+    let res = res.map_err(|e| e.to_string());
+    let saved = log::save(&log::root(), if again { "verify" } else { "copy" }, &from, &target.label(), &res);
+    let code = match &res {
+        Err(e) => {
+            eprintln!("ERROR: {e}");
+            2
+        }
         Ok(r) => {
-            println!("{} files, {} in {:.1}s ({}/s)", r.files, human(r.bytes), r.secs, human((r.bytes as f64 / r.secs.max(0.001)) as u64));
             for x in &r.extra {
                 println!("extra in destination: {x}");
             }
             for x in &r.problems {
                 println!("PROBLEM: {x}");
             }
-            if !r.verified {
-                println!("Verification skipped.");
-            } else if r.ok() {
-                println!("OK, all hashes match.");
-            } else {
-                std::process::exit(1);
+            println!("{} files, {} in {:.1}s ({}/s)", r.files.len(), human(r.bytes()), r.secs, human((r.bytes() as f64 / r.secs.max(0.001)) as u64));
+            for (label, s) in [("verified", st::VERIFIED), ("copied, not verified", st::COPIED), ("copy failed", st::FAILED), ("mismatch", st::MISMATCH), ("not reached", st::WAITING)] {
+                let (n, b) = r.count(s);
+                if n > 0 {
+                    println!("  {n} {label} ({})", human(b));
+                }
             }
+            for (c, v) in r.causes().iter().take(10) {
+                println!("  {:>7}  {c}", v.len());
+            }
+            println!("{}", r.verdict());
+            if r.ok() { 0 } else { 1 }
         }
+    };
+    match saved {
+        Ok(d) => println!("Log: {}", d.display()),
+        Err(e) => eprintln!("Log not saved: {e}"),
     }
+    std::process::exit(code)
 }
 
 fn die(msg: &str) -> ! {

@@ -1,16 +1,17 @@
 #![windows_subsystem = "windows"]
 
-use copyindex::{Phase, Progress, Report, dest::Target, human};
+use copyindex::{Files, Hash, Phase, Problem, Progress, Report, dest::Target, human, log, st};
 use eframe::egui::text::{LayoutJob, TextWrapping};
 use eframe::egui::{
     self, Align, Align2, Button, Color32, CornerRadius, FontFamily, FontId, Id, Key, Layout, Margin, Painter, Pos2, Rect, RichText, ScrollArea, Sense,
-    Shape, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, emath::easing::cubic_out, pos2, vec2,
+    Shape, Stroke, StrokeKind, TextStyle, Ui, UiBuilder, Vec2, emath::easing::cubic_out, pos2, vec2,
 };
+use std::collections::HashMap;
 use std::io;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::Ordering::Relaxed;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -30,7 +31,41 @@ const MUTED: Color32 = Color32::from_rgb(0x6e, 0x71, 0x77);
 const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0x96); // "verified" green
 const ON_ACCENT: Color32 = Color32::from_rgb(0x0d, 0x14, 0x11);
 const COPIED: Color32 = Color32::from_rgb(0x5a, 0x5d, 0x63); // copied, not yet verified
-const BAD: Color32 = Color32::from_rgb(0xd9, 0x7b, 0x6c);
+const BAD: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x5c); // destination differs from source
+const WARN: Color32 = Color32::from_rgb(0xd4, 0xa2, 0x4c); // could not be copied
+const WAIT: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x32); // file not reached yet
+
+/// Windows "Animation effects" is off: no motion, state changes are instant.
+static CALM: AtomicBool = AtomicBool::new(false);
+
+fn calm() -> bool {
+    CALM.load(Relaxed)
+}
+
+/// Animation length, zero when animations are off.
+fn dt(s: f32) -> f32 {
+    if calm() { 0.0 } else { s }
+}
+
+fn animations_off() -> bool {
+    #[link(name = "user32")]
+    unsafe extern "system" {
+        fn SystemParametersInfoW(action: u32, param: u32, out: *mut i32, ini: u32) -> i32;
+    }
+    let mut on = 1;
+    unsafe { SystemParametersInfoW(0x1042, 0, &mut on, 0) != 0 && on == 0 } // SPI_GETCLIENTAREAANIMATION
+}
+
+fn state_look(s: u8) -> (Color32, &'static str) {
+    match s {
+        st::BUSY => (TEXT, "In progress"),
+        st::COPIED => (COPIED, "Copied"),
+        st::VERIFIED => (ACCENT, "Verified"),
+        st::FAILED => (WARN, "Copy failed"),
+        st::MISMATCH => (BAD, "Mismatch"),
+        _ => (WAIT, "Waiting"),
+    }
+}
 
 #[derive(PartialEq, Clone, Copy)]
 enum Kind {
@@ -172,6 +207,9 @@ enum Upd {
     Err(String),
 }
 
+/// What the worker thread hands back: the report (or error) and where its log went.
+type Outcome = (Result<Report, String>, Result<PathBuf, String>);
+
 struct App {
     br: Browser,
     sel: Vec<Entry>,
@@ -186,9 +224,16 @@ struct App {
     threads: usize,
     verify: bool,
     progress: Arc<Progress>,
-    job: Option<(JoinHandle<io::Result<Report>>, Instant)>,
+    job: Option<(JoinHandle<Outcome>, Instant)>,
+    what: &'static str, // "copy" or "verify"
     phase_start: (Phase, Instant),
     result: Option<Result<Report, String>>,
+    log: Option<Result<PathBuf, String>>,
+    view: Option<View>,
+    popup: bool,   // file map window open (vs. minimized into the side card)
+    mini: Rect,    // where the side card is: the window shrinks into it
+    reveal: bool,  // scroll the side panel to that card once
+    flash: Flash,
     upd: Arc<Mutex<Upd>>,
     dspace: (String, Option<(u64, u64)>), // cached free space of the local target
     born: Instant,
@@ -218,27 +263,70 @@ impl App {
         })
     }
 
-    fn start(&mut self) {
-        // a selected folder already covers everything under it
-        let srcs: Vec<PathBuf> = self.sel.iter().filter(|e| !e.path.ancestors().skip(1).any(|a| has(&self.sel, a))).map(|e| e.path.clone()).collect();
+    /// Run `work` in a thread, then always write the log folder.
+    fn launch(&mut self, what: &'static str, from: Vec<String>, work: impl FnOnce(&Target, &Progress) -> io::Result<Report> + Send + 'static) {
         let target = match self.target() {
             Err(e) => return self.result = Some(Err(e)),
             Ok(t) => t,
         };
-        self.result = None;
+        (self.result, self.log, self.view, self.flash) = (None, None, None, Flash::default());
         self.progress = Arc::new(Progress::default());
-        let (p, threads, verify) = (self.progress.clone(), self.threads, self.verify);
-        let h = std::thread::spawn(move || copyindex::run(&srcs, &target, threads, verify, &p));
+        self.what = what;
+        self.popup = true;
+        let p = self.progress.clone();
+        let h = std::thread::spawn(move || {
+            let res = work(&target, &p).map_err(|e| e.to_string());
+            let log = log::save(&log::root(), what, &from, &target.label(), &res).map_err(|e| e.to_string());
+            (res, log)
+        });
         self.job = Some((h, Instant::now()));
+    }
+
+    fn start(&mut self) {
+        // a selected folder already covers everything under it
+        let srcs: Vec<PathBuf> = self.sel.iter().filter(|e| !e.path.ancestors().skip(1).any(|a| has(&self.sel, a))).map(|e| e.path.clone()).collect();
+        let from = srcs.iter().map(|s| s.display().to_string()).collect();
+        let (threads, verify) = (self.threads, self.verify);
+        self.launch("copy", from, move |t, p| copyindex::run(&srcs, t, threads, verify, p));
+    }
+
+    /// Read the destination again and compare it with the hashes of an earlier run.
+    fn verify_again(&mut self, files: Files, hashes: Vec<Option<Hash>>, from: String) {
+        let threads = self.threads;
+        self.launch("verify", vec![from], move |t, p| copyindex::reverify(files, hashes, t, threads, p));
+    }
+
+    fn verify_last(&mut self) {
+        if let Some(Ok(r)) = &self.result {
+            let from = match &self.log {
+                Some(Ok(d)) => d.display().to_string(),
+                _ => "previous run".into(),
+            };
+            self.verify_again(r.files.clone(), r.hashes.clone(), from);
+        }
+    }
+
+    fn verify_from_log(&mut self) {
+        let Some(dir) = rfd::FileDialog::new().set_title("Log folder of the copy to check").set_directory(log::root()).pick_folder() else { return };
+        match log::load(&dir) {
+            Err(e) => self.result = Some(Err(format!("Cannot read {}: {e}", dir.join("index.tsv").display()))),
+            Ok((files, hashes, dest)) => {
+                if Target::parse(&dest).is_ok_and(|t| matches!(t, Target::Local(_))) && !dest.is_empty() {
+                    self.kind = Kind::Local;
+                    self.local = dest;
+                }
+                self.verify_again(files, hashes, dir.display().to_string());
+            }
+        }
     }
 
     fn poll(&mut self) {
         if self.job.as_ref().is_some_and(|(h, _)| h.is_finished()) {
             let (h, _) = self.job.take().unwrap();
-            self.result = Some(match h.join() {
-                Ok(r) => r.map_err(|e| e.to_string()),
-                Err(_) => Err("Internal thread error".into()),
-            });
+            let (res, log) = h.join().unwrap_or_else(|_| (Err("Internal thread error".into()), Err("not saved".into())));
+            self.view = res.as_ref().ok().map(View::new);
+            self.result = Some(res);
+            self.log = Some(log);
             self.dspace.0 = "\0".into(); // free space changed
         }
         let ph = *self.progress.phase.lock().unwrap();
@@ -288,8 +376,8 @@ impl App {
     }
 
     fn side(&mut self, ui: &mut Ui, running: bool) {
-        let fade_p = ui.ctx().animate_bool_with_time_and_easing(id("fade_p"), running || matches!(self.result, Some(Ok(_))), 0.25, cubic_out);
-        let fade_r = ui.ctx().animate_bool_with_time_and_easing(id("fade_r"), self.result.is_some(), 0.25, cubic_out);
+        let fade_p = ui.ctx().animate_bool_with_time_and_easing(id("fade_p"), running || self.log.is_some(), dt(0.25), cubic_out);
+        let fade_r = ui.ctx().animate_bool_with_time_and_easing(id("fade_r"), self.result.is_some(), dt(0.25), cubic_out);
 
         card(ui, |ui| {
             ui.horizontal(|ui| {
@@ -329,7 +417,7 @@ impl App {
                     let resp = ui.interact(r0, id(("sel", &e.path)), Sense::click());
                     let xr = Rect::from_center_size(pos2(r.right() - 18.0, r.center().y), vec2(24.0, 24.0));
                     let x = ui.interact(xr, id(("x", &e.path)), Sense::click());
-                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || x.hovered(), 0.12);
+                    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || x.hovered(), dt(0.12));
                     let mut p = ui.painter().clone();
                     p.multiply_opacity(k);
                     let p = &p;
@@ -383,7 +471,7 @@ impl App {
                         if let Some((free, total)) = self.dspace.1 {
                             ui.add_space(4.0);
                             let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 16.0), Sense::hover());
-                            let tw = text(ui.painter(), pos2(r.right(), r.center().y), &format!("{} wolne z {}", human(free), human(total)), FontId::monospace(12.0), MUTED, r.width(), true);
+                            let tw = text(ui.painter(), pos2(r.right(), r.center().y), &format!("{} free of {}", human(free), human(total)), FontId::monospace(12.0), MUTED, r.width(), true);
                             usage(ui.painter(), Rect::from_min_max(pos2(r.left(), r.center().y - 2.0), pos2(r.right() - tw - 12.0, r.center().y + 2.0)), free, total);
                         }
                     }
@@ -393,7 +481,10 @@ impl App {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Parallel transfers").color(TEXT2));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.add(egui::DragValue::new(&mut self.threads).range(1..=32).speed(0.1));
+                        let (auto, buf) = copyindex::tune(0);
+                        let ram = copyindex::total_ram().map_or("unknown".into(), human);
+                        ui.add(egui::DragValue::new(&mut self.threads).range(0..=32).speed(0.1).custom_formatter(move |n, _| if n == 0.0 { format!("Auto ({auto})") } else { format!("{n}") }))
+                            .on_hover_text(format!("0 = automatic: {auto} transfers with {} buffers each, from {} CPU threads and {ram} RAM", human(buf as u64), std::thread::available_parallelism().map_or(0, |n| n.get())));
                     });
                 });
                 toggle(ui, &mut self.verify, "Verify hashes after copying");
@@ -406,33 +497,234 @@ impl App {
             if cta(ui, "Stop", FIELD, TEXT, true) {
                 self.progress.cancel.store(true, Relaxed);
             }
-        } else if cta(ui, &if n == 0 { "Select what to copy".into() } else { format!("Copy {n} {}", plural(n, "item", "items")) }, ACCENT, ON_ACCENT, n > 0) {
-            self.start();
+        } else {
+            if cta(ui, &if n == 0 { "Select what to copy".into() } else { format!("Copy {n} {}", plural(n, "item", "items")) }, ACCENT, ON_ACCENT, n > 0) {
+                self.start();
+            }
+            ui.vertical_centered(|ui| {
+                if link(ui, "Check an earlier copy from its log folder").clicked() {
+                    self.verify_from_log();
+                }
+            });
         }
 
-        ui.add_space(16.0);
-        if fade_p > 0.0 && (running || matches!(self.result, Some(Ok(_)))) {
+        ui.add_space(12.0);
+        let has_run = running || self.log.is_some();
+        if fade_p > 0.0 && has_run {
             ui.scope(|ui| {
                 ui.multiply_opacity(fade_p);
                 ui.add_space((1.0 - fade_p) * 8.0);
                 let seal = matches!(&self.result, Some(Ok(r)) if r.verified && r.ok());
-                progress_card(ui, &self.progress, self.phase_start.1, running, self.verify, seal);
+                let steps = steps_of(self.what, self.verify);
+                let (rect, open) = progress_card(ui, &self.progress, self.phase_start.1, running, steps, seal);
+                self.mini = rect;
+                if std::mem::take(&mut self.reveal) {
+                    ui.scroll_to_rect(rect, Some(Align::Min));
+                }
+                if open {
+                    self.popup = true;
+                }
             });
             ui.add_space(12.0);
         }
         if let Some(r) = &self.result {
+            let mut act = None;
             ui.scope(|ui| {
                 ui.multiply_opacity(fade_r);
                 ui.add_space((1.0 - fade_r) * 8.0);
-                match r {
-                    Ok(r) => result_card(ui, r),
-                    Err(e) => {
-                        ui.label(RichText::new(e).color(BAD));
-                    }
-                }
+                act = result_card(ui, r, self.log.as_ref());
             });
+            match act {
+                Some(Act::Details) => self.popup = true,
+                Some(Act::Again) => self.verify_last(),
+                Some(Act::Log) => open_log(self.log.as_ref()),
+                None => {}
+            }
         }
     }
+
+    /// Close the file map; the side card it shrinks into scrolls into view.
+    fn minimize(&mut self) {
+        self.popup = false;
+        self.reveal = true;
+    }
+
+    /// The file map window: one square per file, live, then the result and its problems.
+    fn overlay(&mut self, ctx: &egui::Context, running: bool) {
+        let show = self.popup && (running || self.log.is_some());
+        let k = ctx.animate_bool_with_time_and_easing(id("popup"), show, dt(0.32), cubic_out);
+        if k <= 0.0 {
+            return;
+        }
+        if show && ctx.input(|i| i.key_pressed(Key::Escape)) {
+            self.minimize();
+        }
+        let screen = ctx.content_rect();
+        let full = screen.shrink2(vec2(40.0, 32.0));
+        let mini = if self.mini.width() > 0.0 { self.mini } else { Rect::from_center_size(full.center(), full.size() * 0.6) };
+        let rect = Rect::from_min_max(mini.min.lerp(full.min, k), mini.max.lerp(full.max, k));
+
+        egui::Area::new(id("dim")).order(egui::Order::Middle).fixed_pos(screen.min).constrain(false).show(ctx, |ui| {
+            let resp = ui.allocate_rect(screen, Sense::click());
+            ui.painter().rect_filled(screen, 0.0, Color32::from_black_alpha((150.0 * k) as u8));
+            if resp.clicked() {
+                self.minimize();
+            }
+        });
+        egui::Area::new(id("popup")).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
+            ui.allocate_rect(rect, Sense::click()); // clicks inside must not reach the backdrop
+            ui.painter().rect(rect, 10.0, SURFACE, Stroke::new(1.0, EDGE.gamma_multiply(0.6)), StrokeKind::Inside);
+            let c = ((k - 0.4) / 0.6).clamp(0.0, 1.0); // content fades in once the window has room
+            if c <= 0.0 {
+                return;
+            }
+            let inner = rect.shrink2(vec2(28.0, 24.0));
+            ui.scope_builder(UiBuilder::new().max_rect(inner).layout(Layout::top_down(Align::Min)), |ui| {
+                ui.set_clip_rect(inner.expand(6.0));
+                ui.multiply_opacity(c);
+                self.popup_body(ui, running);
+            });
+        });
+    }
+
+    fn popup_body(&mut self, ui: &mut Ui, running: bool) {
+        let p = self.progress.clone();
+        let ph = *p.phase.lock().unwrap();
+        let verify_job = self.what == "verify";
+        ui.horizontal(|ui| {
+            let title = match (&self.result, ph) {
+                (Some(Err(_)), _) => "Stopped by an error",
+                (Some(Ok(r)), _) if r.cancelled => "Cancelled",
+                (Some(Ok(_)), _) if verify_job => "Check finished",
+                (Some(Ok(_)), _) => "Copy finished",
+                (_, Phase::Index) if verify_job => "Preparing",
+                (_, Phase::Index) => "Indexing",
+                (_, Phase::Copy) => "Copying",
+                (_, Phase::Verify) => "Verifying",
+                _ => "Starting",
+            };
+            ui.label(RichText::new(title).family(semi()).size(20.0).color(TEXT));
+            ui.add_space(12.0);
+            steps(ui, &p, ph, running, steps_of(self.what, self.verify));
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if ui.button(if running { "Minimize" } else { "Close" }).on_hover_text("Esc").clicked() {
+                    self.minimize();
+                }
+                if running && ui.button("Stop").clicked() {
+                    p.cancel.store(true, Relaxed);
+                }
+            });
+        });
+        ui.add_space(12.0);
+        stats(ui, &p, ph, self.phase_start.1, running);
+        ui.add_space(12.0);
+
+        let tally = tally(&p);
+        legend(ui, &tally, p.state.get().is_some());
+        ui.add_space(10.0);
+
+        let done_h = match &self.result {
+            None => 0.0,
+            Some(Ok(r)) if !r.problems.is_empty() => {
+                // room for every cause (up to 6) and a few files; the map gives way, it scrolls anyway
+                let causes = (self.view.as_ref().map_or(1, |v| v.causes.len()) + 1).min(6) as f32;
+                let files = r.problems.len().min(8) as f32;
+                (150.0 + (causes * 30.0).max(files * 22.0)).min(ui.available_height() - 100.0)
+            }
+            Some(_) => 96.0,
+        };
+        let map = vec2(ui.available_width(), (ui.available_height() - done_h).max(40.0));
+        let (flash, result, view) = (&mut self.flash, &self.result, &self.view);
+        let tip = |ui: &mut Ui, i: usize| {
+            let Some(list) = p.list.get() else { return };
+            let (rel, size) = &list[i];
+            let s = p.state.get().map_or(st::WAITING, |v| v[i].load(Relaxed));
+            let (col, name) = state_look(s);
+            ui.label(RichText::new(rel).monospace().color(TEXT));
+            ui.horizontal(|ui| {
+                swatch(ui, col);
+                ui.label(RichText::new(format!("{name} · {}", human(*size))).color(TEXT2));
+            });
+            if let (Some(Ok(r)), Some(v)) = (result, view) {
+                if let Some(&k) = v.err_of.get(&i) {
+                    ui.label(RichText::new(format!("{}{}", r.problems[k].err, r.problems[k].detail)).color(if s == st::MISMATCH { BAD } else { WARN }));
+                }
+            }
+        };
+        file_map(ui, map, &p, flash, &tip);
+
+        let Some(res) = &self.result else { return };
+        ui.add_space(14.0);
+        let mut act = None;
+        match res {
+            Err(e) => {
+                ui.label(RichText::new(e).color(BAD));
+            }
+            Ok(r) => {
+                ui.horizontal(|ui| {
+                    if r.verified && r.ok() {
+                        let (rr, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        ui.painter().circle_filled(rr.center(), 10.0, ACCENT);
+                        tick(ui.painter(), rr.center(), ON_ACCENT);
+                    }
+                    ui.label(RichText::new(r.verdict()).family(semi()).size(15.0).color(verdict_color(r)));
+                    ui.label(RichText::new(format!("{} in {}", human(r.bytes()), dur(r.secs as u64))).monospace().color(MUTED));
+                });
+                if let Some(line) = unverified_note(r) {
+                    ui.label(RichText::new(line).color(TEXT2));
+                }
+                if let Some(v) = &mut self.view {
+                    if !r.problems.is_empty() {
+                        ui.add_space(8.0);
+                        let h = (ui.available_height() - 44.0).max(60.0);
+                        problems_panel(ui, r, v, h);
+                    }
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal(|ui| {
+            if matches!(self.log, Some(Ok(_))) && ui.button("Open log folder").clicked() {
+                act = Some(Act::Log);
+            }
+            if matches!(res, Ok(r) if r.hashes.iter().any(Option::is_some)) && ui.button("Verify again").on_hover_text("Read the destination again and compare with these hashes").clicked() {
+                act = Some(Act::Again);
+            }
+            log_line(ui, self.log.as_ref());
+        });
+        match act {
+            Some(Act::Again) => self.verify_last(),
+            Some(Act::Log) => open_log(self.log.as_ref()),
+            _ => {}
+        }
+    }
+}
+
+enum Act {
+    Details,
+    Again,
+    Log,
+}
+
+/// Derived once per report: problems grouped by cause, and which problem belongs to which file.
+struct View {
+    causes: Vec<(String, Vec<usize>)>,
+    sel: Option<usize>,
+    err_of: HashMap<usize, usize>,
+}
+
+impl View {
+    fn new(r: &Report) -> Self {
+        let err_of = r.problems.iter().enumerate().filter_map(|(k, p)| Some((p.file?, k))).collect();
+        View { causes: r.causes(), sel: None, err_of }
+    }
+}
+
+/// When each file last changed state, so the map can flash it.
+#[derive(Default)]
+struct Flash {
+    seen: Vec<u8>,
+    at: Vec<f32>,
 }
 
 impl eframe::App for App {
@@ -471,6 +763,8 @@ impl eframe::App for App {
                 });
             });
         });
+        let ctx = ui.ctx().clone();
+        self.overlay(&ctx, running);
     }
 }
 
@@ -536,7 +830,7 @@ fn browser(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
 
 fn crumbs(ui: &mut Ui, b: &mut Browser, w: f32) {
     let (rect, resp) = ui.allocate_exact_size(vec2(w, 32.0), Sense::click());
-    let edit_hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || b.edit.is_some(), 0.12);
+    let edit_hover = ui.ctx().animate_bool_with_time(resp.id, resp.hovered() || b.edit.is_some(), dt(0.12));
     ui.painter().rect(rect, 8.0, FIELD, Stroke::new(1.0, LINE.lerp_to_gamma(EDGE, edit_hover)), StrokeKind::Inside);
 
     if let Some(s) = &mut b.edit {
@@ -638,8 +932,8 @@ fn section(ui: &mut Ui, t: &str) {
 fn side_row(ui: &mut Ui, e: &Entry, label: &str, active: bool) -> bool {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 32.0), Sense::hover());
     let resp = ui.interact(r, id(("side", label)), Sense::click());
-    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-    let a = ui.ctx().animate_bool_with_time(resp.id.with("a"), active, 0.16);
+    let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), dt(0.12));
+    let a = ui.ctx().animate_bool_with_time(resp.id.with("a"), active, dt(0.16));
     let p = ui.painter();
     p.rect_filled(r, 6.0, HOVER.gamma_multiply((0.6 * h).max(a)));
     if a > 0.0 {
@@ -685,8 +979,8 @@ fn list(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
                 let t = ease(ui, b.at, k.min(16) as f32 * 0.012, 0.22);
                 let r = r0.translate(vec2(b.dir * 12.0 * (1.0 - t), 0.0));
                 let on = implied || has(sel, &e.path);
-                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), 0.12);
-                let s = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("s"), on, 0.16, cubic_out);
+                let h = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), dt(0.12));
+                let s = ui.ctx().animate_bool_with_time_and_easing(resp.id.with("s"), on, dt(0.16), cubic_out);
                 let mut p = ui.painter().clone();
                 p.multiply_opacity(t);
                 let p = &p;
@@ -700,7 +994,7 @@ fn list(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
                 let meta_w = if !room {
                     0.0
                 } else if let Some((free, total)) = e.space {
-                    let tw = text(p, pos2(right, cy), &format!("{} wolne z {}", human(free), human(total)), FontId::monospace(12.0), MUTED, 220.0, true);
+                    let tw = text(p, pos2(right, cy), &format!("{} free of {}", human(free), human(total)), FontId::monospace(12.0), MUTED, 220.0, true);
                     usage(p, Rect::from_min_size(pos2(right - tw - 76.0, cy - 2.0), vec2(64.0, 4.0)), free, total);
                     tw + 88.0
                 } else if !e.dir {
@@ -809,6 +1103,9 @@ fn mark(p: &Painter, c: Pos2) {
 }
 
 fn ease(ui: &Ui, since: Instant, delay: f32, dur: f32) -> f32 {
+    if calm() {
+        return 1.0;
+    }
     let t = ((since.elapsed().as_secs_f32() - delay) / dur).clamp(0.0, 1.0);
     if t < 1.0 {
         ui.ctx().request_repaint();
@@ -833,8 +1130,8 @@ fn keycap(ui: &mut Ui, k: &str) {
 
 fn cta(ui: &mut Ui, label: &str, fill: Color32, ink: Color32, enabled: bool) -> bool {
     let (r, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 40.0), if enabled { Sense::click() } else { Sense::hover() });
-    let h = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), 0.12);
-    let d = ui.ctx().animate_bool_with_time(resp.id.with("d"), enabled && resp.is_pointer_button_down_on(), 0.06);
+    let h = ui.ctx().animate_bool_with_time(resp.id, enabled && resp.hovered(), dt(0.12));
+    let d = ui.ctx().animate_bool_with_time(resp.id.with("d"), enabled && resp.is_pointer_button_down_on(), dt(0.06));
     let r = r.shrink(1.5 * d);
     let (fill, stroke, ink) = if enabled { (fill.lerp_to_gamma(Color32::WHITE, 0.08 * h), fill.lerp_to_gamma(Color32::WHITE, 0.12), ink) } else { (SURFACE, LINE, MUTED) };
     ui.painter().rect(r, 8.0, fill, Stroke::new(1.0, stroke), StrokeKind::Inside);
@@ -850,7 +1147,7 @@ fn toggle(ui: &mut Ui, v: &mut bool, label: &str) {
     if resp.clicked() {
         *v = !*v;
     }
-    let t = ui.ctx().animate_bool_with_time_and_easing(resp.id, *v, 0.16, cubic_out);
+    let t = ui.ctx().animate_bool_with_time_and_easing(resp.id, *v, dt(0.16), cubic_out);
     check(ui.painter(), pos2(r.left() + 8.0, r.center().y), t, false);
     text(ui.painter(), pos2(r.left() + 28.0, r.center().y), label, FontId::proportional(14.0), if resp.hovered() { TEXT } else { TEXT2 }, r.width() - 28.0, false);
 }
@@ -869,7 +1166,8 @@ fn semi() -> FontFamily {
     FontFamily::Name("semi".into())
 }
 
-fn ledger(ui: &mut Ui, ph: Phase, frac: f32, seal: Option<f32>) {
+/// Compact progress for the side card: squares fill by bytes, not files (the file map has one per file).
+fn ledger(ui: &mut Ui, ph: Phase, frac: f32, seal: Option<f32>) -> Rect {
     let (cell, gap, rows) = (8.0, 3.0, 6);
     let w = ui.available_width();
     let cols = ((w + gap) / (cell + gap)).floor().max(1.0) as usize;
@@ -896,6 +1194,7 @@ fn ledger(ui: &mut Ui, ph: Phase, frac: f32, seal: Option<f32>) {
         };
         p.rect_filled(Rect::from_min_size(pos2(x0 + c * (cell + gap), r.top() + row * (cell + gap)), vec2(cell, cell)), 2.0, col);
     }
+    r
 }
 
 fn hline(ui: &mut Ui) {
@@ -908,11 +1207,13 @@ fn link(ui: &mut Ui, t: &str) -> egui::Response {
     ui.add(Button::new(RichText::new(t).color(TEXT2)).frame(false))
 }
 
-fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) {
-    egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(12)).inner_margin(Margin::same(20)).show(ui, |ui| {
+fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
+    egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(20)).show(ui, |ui| {
         ui.set_width(ui.available_width());
         add(ui)
-    });
+    })
+    .response
+    .rect
 }
 
 fn label(ui: &mut Ui, t: &str) {
@@ -928,7 +1229,7 @@ fn seg(ui: &mut Ui, kind: &mut Kind) {
     let (r, _) = ui.allocate_exact_size(vec2(ui.available_width(), 34.0), Sense::hover());
     let w = (r.width() - 4.0) / 3.0;
     let idx = opts.iter().position(|o| o.0 == *kind).unwrap_or(0) as f32;
-    let x = ui.ctx().animate_value_with_time(id("seg"), idx, 0.18);
+    let x = ui.ctx().animate_value_with_time(id("seg"), idx, dt(0.18));
     let p = ui.painter().clone();
     p.rect_filled(r, 8.0, FIELD);
     let cell = |i: f32| Rect::from_min_size(pos2(r.left() + 2.0 + i * w, r.top() + 2.0), vec2(w, r.height() - 4.0));
@@ -963,93 +1264,411 @@ fn remote_fields(ui: &mut Ui, a: &mut App) {
     });
 }
 
-fn progress_card(ui: &mut Ui, p: &Progress, since: Instant, running: bool, verify: bool, seal: bool) {
-    let ph = *p.phase.lock().unwrap();
-    card(ui, |ui| {
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-            let steps: &[(Phase, &str)] = if verify { &[(Phase::Index, "Index"), (Phase::Copy, "Copy"), (Phase::Verify, "Verify")] } else { &[(Phase::Index, "Index"), (Phase::Copy, "Copy")] };
-            for (i, &(step, name)) in steps.iter().enumerate() {
-                let (done, cur) = ((ph as u8) > (step as u8), ph == step);
-                if i > 0 {
-                    let (r, _) = ui.allocate_exact_size(vec2(12.0, 10.0), Sense::hover());
-                    ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.5, if done || cur { ACCENT } else { LINE }));
-                }
-                let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
-                if cur && running {
-                    let t = (ui.input(|i| i.time) % 1.4 / 1.4) as f32;
-                    ui.painter().circle_stroke(r.center(), 4.0 + 6.0 * cubic_out(t), Stroke::new(1.5, ACCENT.gamma_multiply(1.0 - t)));
-                }
-                ui.painter().circle_filled(r.center(), 4.0, if done { ACCENT } else if cur { TEXT } else { LINE });
-                ui.label(RichText::new(name).color(if cur { TEXT } else if done { TEXT2 } else { MUTED }));
-            }
-        });
-        ui.add_space(16.0);
+fn steps_of(what: &str, verify: bool) -> &'static [(Phase, &'static str)] {
+    match (what, verify) {
+        ("verify", _) => &[(Phase::Verify, "Read back and compare")],
+        (_, true) => &[(Phase::Index, "Index"), (Phase::Copy, "Copy"), (Phase::Verify, "Verify")],
+        (_, false) => &[(Phase::Index, "Index"), (Phase::Copy, "Copy")],
+    }
+}
 
-        let (b, t, f, ft) = (p.bytes.load(Relaxed), p.total.load(Relaxed), p.files.load(Relaxed), p.file_total.load(Relaxed));
-        let frac = if ph == Phase::Done { 1.0 } else if t > 0 { b as f32 / t as f32 } else { 0.0 };
-        let fs = ui.ctx().animate_value_with_time(id("frac"), frac, 0.3);
-        ledger(ui, ph, fs.clamp(0.0, 1.0), (ph == Phase::Done && seal).then(|| since.elapsed().as_secs_f32()));
-        ui.add_space(16.0);
-
-        let secs = since.elapsed().as_secs_f64().max(0.001);
-        let speed = b as f64 / secs;
-        match ph {
-            Phase::Index => {
-                ui.label(RichText::new(group(f as u64)).monospace().size(28.0).color(TEXT));
-                ui.label(RichText::new(format!("files found · {}", human(b))).monospace().color(TEXT2));
+/// Step dots; the running step shows its own progress as a ring.
+fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, list: &[(Phase, &str)]) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for (i, &(step, name)) in list.iter().enumerate() {
+            let (done, cur) = ((ph as u8) > (step as u8), ph == step);
+            if i > 0 {
+                let (r, _) = ui.allocate_exact_size(vec2(14.0, 12.0), Sense::hover());
+                ui.painter().line_segment([r.left_center(), r.right_center()], Stroke::new(1.5, if done || cur { ACCENT } else { LINE }));
             }
-            Phase::Copy | Phase::Verify | Phase::Done => {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 2.0;
-                    ui.label(RichText::new(format!("{:.0}", fs * 100.0)).monospace().size(28.0).color(TEXT));
-                    ui.label(RichText::new("%").monospace().size(16.0).color(MUTED));
-                    if running {
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let eta = if speed > 0.0 { (t.saturating_sub(b) as f64 / speed) as u64 } else { 0 };
-                            ui.label(RichText::new(format!("{}/s · {}", human(speed as u64), dur(eta))).monospace().color(MUTED));
-                        });
-                    }
-                });
-                ui.label(RichText::new(format!("{} / {} files · {} / {}", group(f as u64), group(ft as u64), human(b), human(t))).monospace().color(TEXT2));
+            let (r, _) = ui.allocate_exact_size(vec2(14.0, 14.0), Sense::hover());
+            let c = r.center();
+            if cur && running {
+                ui.painter().circle_stroke(c, 6.0, Stroke::new(2.0, LINE));
+                let (b, tot) = (p.bytes.load(Relaxed), p.total.load(Relaxed));
+                if ph == Phase::Index || tot == 0 {
+                    // indexing has no total yet: a turning quarter ring
+                    let a = if calm() { 0.0 } else { ui.input(|i| i.time) as f32 * 4.0 };
+                    arc(ui.painter(), c, 6.0, a, a + 1.6, Stroke::new(2.0, ACCENT));
+                } else {
+                    let f = (b as f32 / tot as f32).clamp(0.0, 1.0);
+                    arc(ui.painter(), c, 6.0, -std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2 + f * std::f32::consts::TAU, Stroke::new(2.0, ACCENT));
+                }
+            } else {
+                ui.painter().circle_filled(c, 4.0, if done { ACCENT } else if cur { TEXT } else { LINE });
             }
-            Phase::Idle => {}
-        }
-        if running {
-            let cur = p.current.lock().unwrap().clone();
-            ui.add(egui::Label::new(RichText::new(cur).color(MUTED).small()).truncate());
+            ui.label(RichText::new(name).color(if cur { TEXT } else if done { TEXT2 } else { MUTED }));
         }
     });
 }
 
-fn result_card(ui: &mut Ui, r: &Report) {
-    card(ui, |ui| {
-        let (head, col) = match (r.verified, r.ok()) {
-            (true, true) => (format!("{} files, all hashes match", group(r.files as u64)), ACCENT),
-            (false, true) => (format!("{} files copied, not verified", group(r.files as u64)), TEXT),
-            (_, false) => (format!("{} problems in {} files", group(r.problems.len() as u64), group(r.files as u64)), BAD),
-        };
-        ui.horizontal(|ui| {
-            if col == ACCENT {
-                let (r, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
-                ui.painter().circle_filled(r.center(), 10.0, ACCENT);
-                tick(ui.painter(), r.center(), ON_ACCENT);
-            }
-            ui.add(egui::Label::new(RichText::new(head).family(semi()).size(15.0).color(if col == ACCENT { TEXT } else { col })).wrap());
-        });
-        ui.label(RichText::new(format!("{} in {} · {}/s average", human(r.bytes), dur(r.secs as u64), human((r.bytes as f64 / r.secs.max(0.001)) as u64))).monospace().color(MUTED));
-        if !r.problems.is_empty() || !r.extra.is_empty() {
-            ui.add_space(12.0);
-            ScrollArea::vertical().id_salt("problems").max_height(160.0).show(ui, |ui| {
-                for x in &r.problems {
-                    ui.label(RichText::new(x).monospace().color(BAD).small());
-                }
-                for x in &r.extra {
-                    ui.label(RichText::new(format!("extra in destination: {x}")).monospace().color(MUTED).small());
-                }
+fn arc(p: &Painter, c: Pos2, r: f32, from: f32, to: f32, s: Stroke) {
+    let pts = (0..=32).map(|k| from + (to - from) * k as f32 / 32.0).map(|a| c + vec2(a.cos(), a.sin()) * r).collect();
+    p.add(Shape::line(pts, s));
+}
+
+/// Big percentage, speed, ETA, counts and the current file.
+fn stats(ui: &mut Ui, p: &Progress, ph: Phase, since: Instant, running: bool) {
+    let (b, tot, f, ft) = (p.bytes.load(Relaxed), p.total.load(Relaxed), p.files.load(Relaxed), p.file_total.load(Relaxed));
+    let frac = done_frac(p, ph);
+    let fs = ui.ctx().animate_value_with_time(id("frac"), frac, dt(0.3)).clamp(0.0, 1.0);
+    let secs = since.elapsed().as_secs_f64().max(0.001);
+    let speed = b as f64 / secs;
+    match ph {
+        Phase::Index | Phase::Idle => {
+            ui.horizontal(|ui| {
+                ui.label(RichText::new(group(f as u64)).monospace().size(28.0).color(TEXT));
+                ui.label(RichText::new(format!("files found · {}", human(b))).monospace().color(TEXT2));
             });
         }
+        Phase::Copy | Phase::Verify | Phase::Done => {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 2.0;
+                ui.label(RichText::new(format!("{:.0}", fs * 100.0)).monospace().size(28.0).color(TEXT));
+                ui.label(RichText::new("%").monospace().size(16.0).color(MUTED));
+                if running {
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        // many small files are slow per byte: take the longer of the byte and file estimates
+                        let fspeed = f as f64 / secs;
+                        let by_bytes = if speed > 0.0 { tot.saturating_sub(b) as f64 / speed } else { 0.0 };
+                        let by_files = if fspeed > 0.0 { ft.saturating_sub(f) as f64 / fspeed } else { 0.0 };
+                        let eta = by_bytes.max(by_files) as u64;
+                        ui.label(RichText::new(format!("{}/s · {} left", human(speed as u64), dur(eta))).monospace().color(MUTED));
+                    });
+                }
+            });
+            ui.label(RichText::new(format!("{} / {} files · {} / {}", group(f as u64), group(ft as u64), human(b), human(tot))).monospace().color(TEXT2));
+        }
+    }
+    if running {
+        let cur = p.current.lock().unwrap().clone();
+        ui.add(egui::Label::new(RichText::new(cur).color(MUTED).small()).truncate());
+    }
+}
+
+/// Phase progress: mean of bytes done and files done. Bytes alone sit at 100 % while
+/// thousands of small files are still left; files alone crawl through one big file.
+fn done_frac(p: &Progress, ph: Phase) -> f32 {
+    if ph == Phase::Done {
+        return 1.0;
+    }
+    let part = |a: u64, b: u64| if b > 0 { a as f32 / b as f32 } else { 1.0 };
+    let (b, tot, f, ft) = (p.bytes.load(Relaxed), p.total.load(Relaxed), p.files.load(Relaxed), p.file_total.load(Relaxed));
+    if ft == 0 { 0.0 } else { (part(b, tot) + part(f as u64, ft as u64)) / 2.0 }
+}
+
+/// Files and bytes per state, live.
+fn tally(p: &Progress) -> [(usize, u64); 6] {
+    let mut out = [(0, 0); 6];
+    if let (Some(list), Some(state)) = (p.list.get(), p.state.get()) {
+        for (s, f) in state.iter().zip(list.iter()) {
+            let o = &mut out[s.load(Relaxed) as usize];
+            o.0 += 1;
+            o.1 += f.1;
+        }
+    }
+    out
+}
+
+fn swatch(ui: &mut Ui, col: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(10.0, 10.0), Sense::hover());
+    ui.painter().rect_filled(r, 2.0, col);
+}
+
+fn legend(ui: &mut Ui, tally: &[(usize, u64); 6], known: bool) {
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.0;
+        for s in [st::WAITING, st::BUSY, st::COPIED, st::VERIFIED, st::FAILED, st::MISMATCH] {
+            let (n, b) = tally[s as usize];
+            let always = matches!(s, st::WAITING | st::COPIED | st::VERIFIED);
+            if !known || (n == 0 && !always) {
+                continue;
+            }
+            let (col, name) = state_look(s);
+            swatch(ui, col);
+            ui.label(RichText::new(name).color(TEXT2));
+            ui.label(RichText::new(group(n as u64)).monospace().color(TEXT));
+            if s != st::BUSY {
+                ui.label(RichText::new(human(b)).monospace().color(MUTED));
+            }
+            ui.add_space(14.0);
+        }
+        if !known {
+            ui.label(RichText::new("Every square is one file. The map fills in as files are found.").color(MUTED));
+        }
     });
+}
+
+/// One square per file, colored by state, in index order (folder by folder).
+/// Squares shrink down to 2 px; past that the map scrolls. Hover shows the file.
+fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(&mut Ui, usize)) {
+    let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+    let (list, states) = (p.list.get(), p.state.get());
+    let n = list.map_or(p.files.load(Relaxed), |l| l.len()); // while indexing: files found so far
+    ui.painter().rect_filled(rect, 6.0, BG);
+    if n == 0 {
+        return;
+    }
+    let now = ui.input(|i| i.time) as f32;
+    if let Some(s) = states {
+        if fl.seen.len() != s.len() {
+            fl.seen = s.iter().map(|x| x.load(Relaxed)).collect();
+            fl.at = vec![f32::MIN; s.len()];
+        }
+        for (i, x) in s.iter().enumerate() {
+            let v = x.load(Relaxed);
+            if v != fl.seen[i] {
+                fl.seen[i] = v;
+                fl.at[i] = now;
+            }
+        }
+    }
+
+    let area = rect.shrink(8.0);
+    let ppp = ui.ctx().pixels_per_point();
+    let (w, h) = (area.width() * ppp, area.height() * ppp);
+    let pitch = (w * h / n as f32).sqrt().floor().clamp(2.0, (22.0 * ppp).round());
+    let gap = if pitch >= 9.0 { 2.0 } else if pitch >= 3.0 { 1.0 } else { 0.0 };
+    let cols = ((w / pitch).floor() as usize).max(1);
+    let rows = n.div_ceil(cols);
+    let x0 = ((area.left() * ppp).round() + ((w - cols as f32 * pitch) / 2.0).floor()) / ppp;
+    let (step, cell) = (pitch / ppp, (pitch - gap) / ppp);
+    let mut flashing = false;
+
+    ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
+        ScrollArea::vertical().id_salt("map").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
+            ui.set_height(rows as f32 * step);
+            let slack = (area.height() - rows as f32 * step).max(0.0) / 2.0; // fits: center vertically
+            let y0 = ((ui.max_rect().top() + slack) * ppp).round() / ppp;
+            let r0 = (vp.min.y / step).floor().max(0.0) as usize;
+            let r1 = ((vp.max.y / step).ceil() as usize + 1).min(rows);
+            let mut mesh = egui::Mesh::default();
+            let count = (r1.saturating_sub(r0) * cols).min(n);
+            mesh.reserve_vertices(count * 4);
+            mesh.reserve_triangles(count * 2);
+            for r in r0..r1 {
+                for c in 0..cols {
+                    let i = r * cols + c;
+                    if i >= n {
+                        break;
+                    }
+                    let mut col = match states {
+                        Some(s) => state_look(s[i].load(Relaxed)).0,
+                        None if calm() => WAIT,
+                        // indexing: diagonal bands sweep over the files found so far
+                        None => WAIT.lerp_to_gamma(EDGE, (((c + r) as f32 * 0.06 - now * 2.5).sin() * 0.5 + 0.5).powi(8)),
+                    };
+                    if states.is_some() && !calm() {
+                        let age = now - fl.at[i];
+                        if age < 0.5 {
+                            col = col.lerp_to_gamma(Color32::WHITE, 0.45 * (1.0 - age / 0.5).powi(2));
+                            flashing = true;
+                        }
+                    }
+                    mesh.add_colored_rect(Rect::from_min_size(pos2(x0 + c as f32 * step, y0 + r as f32 * step), vec2(cell, cell)), col);
+                }
+            }
+            ui.painter().add(Shape::mesh(mesh));
+
+            let resp = ui.interact(ui.max_rect(), id("map-hover"), Sense::hover());
+            if let (Some(pos), Some(_)) = (resp.hover_pos(), list) {
+                let (c, r) = (((pos.x - x0) / step).floor(), ((pos.y - y0) / step).floor());
+                let i = r as usize * cols + c as usize;
+                if c >= 0.0 && (c as usize) < cols && r >= 0.0 && i < n {
+                    let cr = Rect::from_min_size(pos2(x0 + c * step, y0 + r * step), vec2(cell, cell));
+                    ui.painter().rect_stroke(cr.expand(1.5), 2.0, Stroke::new(1.5, TEXT), StrokeKind::Outside);
+                    resp.on_hover_ui_at_pointer(|ui| tip(ui, i));
+                }
+            }
+        });
+    });
+    if flashing || states.is_none() {
+        ui.ctx().request_repaint_after(Duration::from_millis(33)); // capped: an uncapped loop steals CPU from the copy
+    }
+}
+
+/// Causes on the left (click to filter), the affected files on the right. Both lists are virtual: 100k problems stay smooth.
+fn problems_panel(ui: &mut Ui, r: &Report, v: &mut View, h: f32) {
+    let w = ui.available_width();
+    let lw = (w * 0.42).min(460.0);
+    ui.allocate_ui_with_layout(vec2(w, h), Layout::left_to_right(Align::Min), |ui| {
+        ui.spacing_mut().item_spacing.x = 12.0;
+        ui.allocate_ui_with_layout(vec2(lw, h), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(vec2(lw, h));
+            ui.label(RichText::new("Problems by cause").family(semi()).color(TEXT));
+            ScrollArea::vertical().id_salt("causes").auto_shrink([false, false]).show(ui, |ui| {
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let rows: Vec<(Option<usize>, String, usize)> =
+                    std::iter::once((None, "All problems".to_string(), r.problems.len())).chain(v.causes.iter().enumerate().map(|(k, (c, l))| (Some(k), c.clone(), l.len()))).collect();
+                for (k, cause, count) in rows {
+                    let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::click());
+                    let on = v.sel == k;
+                    let hv = ui.ctx().animate_bool_with_time(resp.id, resp.hovered(), dt(0.12));
+                    ui.painter().rect_filled(rr, 6.0, if on { HOVER } else { HOVER.gamma_multiply(0.6 * hv) });
+                    let ink = if on { TEXT } else { TEXT2 };
+                    text(ui.painter(), pos2(rr.left() + 64.0, rr.center().y), &group(count as u64), FontId::monospace(12.0), ink, 60.0, true);
+                    text(ui.painter(), pos2(rr.left() + 76.0, rr.center().y), &cause, FontId::proportional(13.0), ink, rr.width() - 84.0, false);
+                    if resp.clone().on_hover_text(&cause).clicked() {
+                        v.sel = k;
+                    }
+                }
+            });
+        });
+        let rw = ui.available_width();
+        ui.allocate_ui_with_layout(vec2(rw, h), Layout::top_down(Align::Min), |ui| {
+            ui.set_min_size(vec2(rw, h));
+            let all: Vec<usize>;
+            let list: &[usize] = match v.sel {
+                Some(k) => &v.causes[k].1,
+                None => {
+                    all = (0..r.problems.len()).collect();
+                    &all
+                }
+            };
+            ui.label(RichText::new(format!("{} {}", group(list.len() as u64), plural(list.len(), "file or folder", "files and folders"))).family(semi()).color(TEXT));
+            ScrollArea::vertical().id_salt(("plist", v.sel)).auto_shrink([false, false]).show_rows(ui, 22.0, list.len(), |ui, range| {
+                ui.spacing_mut().item_spacing.y = 0.0;
+                for &k in &list[range] {
+                    let pr: &Problem = &r.problems[k];
+                    let (rr, resp) = ui.allocate_exact_size(vec2(ui.available_width(), 22.0), Sense::hover());
+                    let col = if pr.stage == "verify" { BAD } else { WARN };
+                    ui.painter().rect_filled(Rect::from_center_size(pos2(rr.left() + 5.0, rr.center().y), vec2(6.0, 6.0)), 1.0, col);
+                    text(ui.painter(), pos2(rr.left() + 16.0, rr.center().y), &format!("{}{}", pr.path, pr.detail), FontId::monospace(12.0), TEXT2, rr.width() - 20.0, false);
+                    resp.on_hover_text(pr.to_string());
+                }
+            });
+        });
+    });
+}
+
+/// Red only when the destination differs from the source; files that could not be read are a warning.
+fn verdict_color(r: &Report) -> Color32 {
+    if r.ok() {
+        TEXT
+    } else if r.problems.iter().any(|p| p.stage == "verify") {
+        BAD
+    } else {
+        WARN
+    }
+}
+
+/// Says outright which files were left out of verification and why.
+fn unverified_note(r: &Report) -> Option<String> {
+    let (nf, bf) = r.count(st::FAILED);
+    let (nw, bw) = r.count(st::WAITING);
+    let mut parts = vec![];
+    if nf > 0 {
+        parts.push(format!("{} {} ({}) could not be copied, so there was nothing to verify", group(nf as u64), plural(nf, "file", "files"), human(bf)));
+    }
+    if nw > 0 {
+        parts.push(format!("{} {} ({}) were not reached", group(nw as u64), plural(nw, "file", "files"), human(bw)));
+    }
+    if !r.extra.is_empty() {
+        parts.push(format!("{} extra {} in the destination (not an error)", group(r.extra.len() as u64), plural(r.extra.len(), "file", "files")));
+    }
+    (!parts.is_empty()).then(|| parts.join(" · ") + ".")
+}
+
+fn log_line(ui: &mut Ui, log: Option<&Result<PathBuf, String>>) {
+    match log {
+        Some(Ok(d)) => ui.add(egui::Label::new(RichText::new(format!("Log: {}", d.display())).color(MUTED).small()).truncate()),
+        Some(Err(e)) => ui.add(egui::Label::new(RichText::new(format!("Log not saved: {e}")).color(WARN).small()).truncate()),
+        None => return,
+    };
+}
+
+fn open_log(log: Option<&Result<PathBuf, String>>) {
+    if let Some(Ok(d)) = log {
+        let _ = Command::new("explorer").arg(d).spawn();
+    }
+}
+
+/// Side card: steps, a compact ledger and numbers. Click "Show files" to open the file map. Returns its rect.
+fn progress_card(ui: &mut Ui, p: &Progress, since: Instant, running: bool, list: &[(Phase, &str)], seal: bool) -> (Rect, bool) {
+    let ph = *p.phase.lock().unwrap();
+    let mut open = false;
+    let rect = card(ui, |ui| {
+        ui.horizontal(|ui| {
+            steps(ui, p, ph, running, list);
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                if link(ui, "Show files").clicked() {
+                    open = true;
+                }
+            });
+        });
+        ui.add_space(14.0);
+        let frac = done_frac(p, ph);
+        let fs = ui.ctx().animate_value_with_time(id("frac"), frac, dt(0.3));
+        let r = ledger(ui, ph, fs.clamp(0.0, 1.0), (ph == Phase::Done && seal).then(|| since.elapsed().as_secs_f32()));
+        if ui.interact(r, id("ledger"), Sense::click()).on_hover_cursor(egui::CursorIcon::PointingHand).clicked() {
+            open = true;
+        }
+        ui.add_space(14.0);
+        stats(ui, p, ph, since, running);
+    });
+    (rect, open)
+}
+
+fn result_card(ui: &mut Ui, r: &Result<Report, String>, log: Option<&Result<PathBuf, String>>) -> Option<Act> {
+    let mut act = None;
+    card(ui, |ui| {
+        match r {
+            Err(e) => {
+                ui.label(RichText::new(e).color(BAD));
+            }
+            Ok(r) => {
+                ui.horizontal(|ui| {
+                    if r.verified && r.ok() {
+                        let (rr, _) = ui.allocate_exact_size(vec2(20.0, 20.0), Sense::hover());
+                        ui.painter().circle_filled(rr.center(), 10.0, ACCENT);
+                        tick(ui.painter(), rr.center(), ON_ACCENT);
+                    }
+                    ui.add(egui::Label::new(RichText::new(r.verdict()).family(semi()).size(15.0).color(verdict_color(r))).wrap());
+                });
+                ui.label(RichText::new(format!("{} in {} · {}/s average", human(r.bytes()), dur(r.secs as u64), human((r.bytes() as f64 / r.secs.max(0.001)) as u64))).monospace().color(MUTED));
+                ui.add_space(6.0);
+                for s in [st::VERIFIED, st::COPIED, st::FAILED, st::MISMATCH, st::WAITING] {
+                    let (n, b) = r.count(s);
+                    if n == 0 {
+                        continue;
+                    }
+                    ui.horizontal(|ui| {
+                        let (col, name) = state_look(s);
+                        swatch(ui, col);
+                        ui.label(RichText::new(if s == st::WAITING { "Not reached" } else { name }).color(TEXT2));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(RichText::new(human(b)).monospace().color(MUTED));
+                            ui.label(RichText::new(group(n as u64)).monospace().color(TEXT));
+                        });
+                    });
+                }
+                if let Some(line) = unverified_note(r) {
+                    ui.add(egui::Label::new(RichText::new(line).color(TEXT2).small()).wrap());
+                }
+                for (c, v) in r.causes().iter().take(3) {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(group(v.len() as u64)).monospace().color(TEXT));
+                        ui.add(egui::Label::new(RichText::new(c).color(MUTED).small()).truncate());
+                    });
+                }
+            }
+        }
+        ui.add_space(8.0);
+        ui.horizontal_wrapped(|ui| {
+            if r.is_ok() && ui.button("Details").clicked() {
+                act = Some(Act::Details);
+            }
+            if matches!(log, Some(Ok(_))) && ui.button("Open log folder").clicked() {
+                act = Some(Act::Log);
+            }
+            if matches!(r, Ok(r) if r.hashes.iter().any(Option::is_some)) && ui.button("Verify again").clicked() {
+                act = Some(Act::Again);
+            }
+        });
+        log_line(ui, log);
+    });
+    act
 }
 
 fn group(n: u64) -> String {
@@ -1150,7 +1769,7 @@ fn style(ctx: &egui::Context) {
         s.spacing.item_spacing = vec2(8.0, 8.0);
         s.spacing.button_padding = vec2(12.0, 6.0);
         s.spacing.interact_size.y = 32.0;
-        s.animation_time = 0.12;
+        s.animation_time = dt(0.12);
         let v = &mut s.visuals;
         v.panel_fill = BG;
         v.window_fill = SURFACE;
@@ -1189,6 +1808,7 @@ fn main() -> eframe::Result {
         "CopyIndex",
         opts,
         Box::new(|cc| {
+            CALM.store(animations_off(), Relaxed);
             style(&cc.egui_ctx);
             let upd = Arc::new(Mutex::new(Upd::Idle));
             check_update(upd.clone());
@@ -1209,12 +1829,19 @@ fn main() -> eframe::Result {
                 pass: String::new(),
                 key: String::new(),
                 rpath: String::new(),
-                threads: 4,
+                threads: 0,
                 verify: true,
                 progress: Arc::new(Progress::default()),
                 job: None,
+                what: "copy",
                 phase_start: (Phase::Idle, Instant::now()),
                 result: None,
+                log: None,
+                view: None,
+                popup: false,
+                mini: Rect::NOTHING,
+                reveal: false,
+                flash: Flash::default(),
                 upd,
                 dspace: ("\0".into(), None),
                 born: Instant::now(),

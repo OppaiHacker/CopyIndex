@@ -3,7 +3,7 @@
 
 use crate::join;
 use std::fs::{self, File};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -48,6 +48,17 @@ impl Target {
         }
     }
 
+    /// For logs and the UI: never contains the password.
+    pub fn label(&self) -> String {
+        match self {
+            Target::Local(p) => p.display().to_string(),
+            Target::Sftp { host, port, user, key, path, .. } => {
+                format!("sftp://{user}@{host}:{port}{path}{}", key.as_ref().map_or(String::new(), |k| format!("?key={}", k.display())))
+            }
+            Target::Ftp { host, port, user, path, .. } => format!("ftp://{user}@{host}:{port}{path}"),
+        }
+    }
+
     pub fn connect(&self) -> io::Result<Box<dyn Dest>> {
         Ok(match self {
             Target::Local(root) => Box::new(Local(std::path::absolute(root)?)),
@@ -81,13 +92,38 @@ impl Dest for Local {
         fs::create_dir_all(join(&self.0, rel))
     }
     fn put(&mut self, rel: &str, size: u64, mtime: SystemTime, f: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
-        let mut file = File::create(join(&self.0, rel))?;
-        file.set_len(size)?; // preallocate: less fragmentation, fail early on full disk
-        f(&mut file)?;
-        file.set_modified(mtime)
+        let path = join(&self.0, rel);
+        // replacing an existing file: delete + create is ~1/3 faster on NTFS than truncating it in place
+        let _ = fs::remove_file(&path);
+        let mut file = File::create(&path)?;
+        let r = (|| {
+            file.set_len(size)?; // preallocate: less fragmentation, fail early on full disk
+            f(&mut file)?;
+            let end = file.stream_position()?;
+            if end != size {
+                file.set_len(end)?; // source changed size while copying
+            }
+            file.set_modified(mtime)
+        })();
+        if r.is_err() {
+            // a preallocated, half-written file has the right size and looks complete: never leave one
+            drop(file);
+            let _ = fs::remove_file(&path);
+        }
+        r
     }
     fn get(&mut self, rel: &str, f: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
-        f(&mut File::open(join(&self.0, rel))?)
+        let path = join(&self.0, rel);
+        #[cfg(windows)]
+        {
+            // FILE_FLAG_NO_BUFFERING: read what is on the disk, not the cache the copy just filled.
+            // Needs sector-aligned reads: `parallel` hands out an aligned 1 MiB buffer.
+            use std::os::windows::fs::OpenOptionsExt;
+            if let Ok(mut file) = fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(&path) {
+                return f(&mut file);
+            }
+        }
+        f(&mut File::open(path)?)
     }
     fn list(&mut self, prefix: &str) -> io::Result<Vec<(String, u64)>> {
         Ok(crate::walk(&self.0, prefix, None)?.files)
@@ -132,7 +168,11 @@ impl Dest for Sftp {
     }
     fn put(&mut self, rel: &str, _size: u64, mtime: SystemTime, f: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
         let p = self.path(rel);
-        f(&mut self.sftp.create(&p)?)?;
+        let r = self.sftp.create(&p).map_err(io::Error::from).and_then(|mut w| f(&mut w));
+        if r.is_err() {
+            let _ = self.sftp.unlink(&p); // no half-written file under the real name
+        }
+        r?;
         let t = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let st = ssh2::FileStat { size: None, uid: None, gid: None, perm: None, atime: Some(t), mtime: Some(t) };
         let _ = self.sftp.setstat(&p, st); // best effort, some servers refuse

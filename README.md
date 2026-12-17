@@ -2,7 +2,11 @@
 
 File copy for Windows that proves the copy is correct. CopyIndex indexes the source, copies in parallel while hashing, then reads the destination back and compares every file against the source with BLAKE3.
 
-![CopyIndex](assets/screenshot.png)
+![CopyIndex: select files and folders, pick a destination](assets/screenshot.png)
+
+| Copy and verify | Result |
+| --- | --- |
+| ![One square per file: waiting, in progress, copied, verified](assets/screenshot-progress.png) | ![All files copied and verified, hashes match](assets/screenshot-result.png) |
 
 ## How it works
 
@@ -59,7 +63,7 @@ For a portable setup, download `copyindex-gui.exe` and `copyindex.exe` from the 
 
 Run `copyindex-gui.exe`, select files and folders, choose a destination and press **Copy**.
 
-While it runs, a window shows one square per file: waiting, in progress, copied, verified, could not be copied, mismatch. Hover a square to see the file and its error. **Minimize** (or Esc) shrinks the window into the side panel; **Show files** opens it again.
+While it runs, a window shows one square per file: waiting, in progress, copied, verified, could not be copied, mismatch. Hover a square to see the file and its error. When it finishes, the window shows the result, the log folder and **Verify again**. **Minimize** (or Esc) shrinks the window into the side panel; **Show files** opens it again.
 
 | Input | Action |
 | --- | --- |

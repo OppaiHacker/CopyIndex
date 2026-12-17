@@ -147,12 +147,13 @@ pub struct Report {
     pub skipped: usize,
     pub verified: bool,
     pub cancelled: bool,
+    pub denied: Vec<String>,
     pub secs: f64,
 }
 
 impl Report {
     pub fn ok(&self) -> bool {
-        self.problems.is_empty() && !self.cancelled
+        self.problems.is_empty() && !self.cancelled && self.denied.is_empty()
     }
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.1).sum()
@@ -173,6 +174,9 @@ impl Report {
         let n = self.files.len();
         if self.cancelled {
             "Cancelled".into()
+        } else if !self.denied.is_empty() {
+            let k = self.denied.len();
+            format!("{k} {} need administrator rights, nothing was copied", if k == 1 { "path" } else { "paths" })
         } else if !self.ok() {
             format!("{} {} in {n} files", self.problems.len(), if self.problems.len() == 1 { "problem" } else { "problems" })
         } else if self.verified {
@@ -180,6 +184,68 @@ impl Report {
         } else {
             format!("{n} files copied, not verified")
         }
+    }
+}
+
+pub fn open_src(path: &Path) -> io::Result<File> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        fs::OpenOptions::new().read(true).custom_flags(0x0200_0000).open(path)
+    }
+    #[cfg(not(windows))]
+    File::open(path)
+}
+
+pub fn is_admin() -> bool {
+    #[cfg(windows)]
+    {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn IsUserAnAdmin() -> i32;
+        }
+        unsafe { IsUserAnAdmin() != 0 }
+    }
+    #[cfg(not(windows))]
+    true
+}
+
+fn backup_privilege() {
+    #[cfg(windows)]
+    {
+        use std::ffi::c_void;
+        #[repr(C)]
+        struct TokenPrivileges {
+            count: u32,
+            low: u32,
+            high: i32,
+            attrs: u32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut c_void;
+            fn CloseHandle(h: *mut c_void) -> i32;
+        }
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn OpenProcessToken(p: *mut c_void, access: u32, token: *mut *mut c_void) -> i32;
+            fn LookupPrivilegeValueW(system: *const u16, name: *const u16, luid: *mut u64) -> i32;
+            fn AdjustTokenPrivileges(token: *mut c_void, disable_all: i32, new: *const TokenPrivileges, len: u32, prev: *mut c_void, ret: *mut u32) -> i32;
+        }
+        static ONCE: std::sync::Once = std::sync::Once::new();
+        ONCE.call_once(|| unsafe {
+            let mut token = std::ptr::null_mut();
+            if OpenProcessToken(GetCurrentProcess(), 0x28, &mut token) == 0 {
+                return;
+            }
+            let name: Vec<u16> = "SeBackupPrivilege\0".encode_utf16().collect();
+            let mut luid = 0u64;
+            if LookupPrivilegeValueW(std::ptr::null(), name.as_ptr(), &mut luid) != 0 {
+                let tp = TokenPrivileges { count: 1, low: luid as u32, high: (luid >> 32) as i32, attrs: 2 };
+                AdjustTokenPrivileges(token, 0, &tp, 0, std::ptr::null_mut(), std::ptr::null_mut());
+            }
+            CloseHandle(token);
+        });
     }
 }
 
@@ -212,16 +278,22 @@ pub fn join(root: &Path, rel: &str) -> PathBuf {
 }
 
 pub struct Walk {
+    pub denied: Vec<String>,
     pub dirs: Vec<String>,
     pub files: Vec<(String, u64)>,
     pub errs: Vec<(String, String)>,
 }
 
 pub fn walk(base: &Path, prefix: &str, p: Option<&Progress>) -> io::Result<Walk> {
-    let mut w = Walk { dirs: vec![], files: vec![], errs: vec![] };
+    let mut w = Walk { denied: vec![], dirs: vec![], files: vec![], errs: vec![] };
+    let probe = p.is_some() && !is_admin();
+    let readable = |rel: &str| !probe || open_src(&join(base, rel)).err().is_none_or(|e| e.kind() != io::ErrorKind::PermissionDenied);
     let meta = fs::metadata(join(base, prefix))?;
     if meta.is_file() {
-        w.files.push((prefix.to_string(), meta.len()));
+        match readable(prefix) {
+            true => w.files.push((prefix.to_string(), meta.len())),
+            false => w.denied.push(prefix.to_string()),
+        }
         return Ok(w);
     }
     if !prefix.is_empty() {
@@ -235,7 +307,10 @@ pub fn walk(base: &Path, prefix: &str, p: Option<&Progress>) -> io::Result<Walk>
         let rd = match fs::read_dir(join(base, &rel)) {
             Ok(rd) => rd,
             Err(e) => {
-                w.errs.push((rel, e.to_string()));
+                match e.kind() {
+                    io::ErrorKind::PermissionDenied => w.denied.push(rel),
+                    _ => w.errs.push((rel, e.to_string())),
+                }
                 continue;
             }
         };
@@ -257,6 +332,10 @@ pub fn walk(base: &Path, prefix: &str, p: Option<&Progress>) -> io::Result<Walk>
                 w.dirs.push(r.clone());
                 stack.push(r);
             } else if ft.is_file() {
+                if !readable(&r) {
+                    w.denied.push(r);
+                    continue;
+                }
                 if let Some(p) = p {
                     p.files.fetch_add(1, Relaxed);
                     p.bytes.fetch_add(len, Relaxed);
@@ -332,8 +411,12 @@ fn parallel(
     (errs.into_inner().unwrap(), conn.into_inner().unwrap())
 }
 
-pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resume: bool, p: &Progress) -> io::Result<Report> {
+pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resume: bool, skip_denied: bool, p: &Progress) -> io::Result<Report> {
     let t0 = Instant::now();
+    if is_admin() {
+        backup_privilege();
+    }
+    let mut denied = vec![];
     let verify = verify || resume;
 
     p.start(Phase::Index);
@@ -359,12 +442,14 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resu
             let re = |rel: &mut String| *rel = to_dest(rel, &real, &prefix);
             w.files.iter_mut().for_each(|f| re(&mut f.0));
             w.errs.iter_mut().for_each(|e| re(&mut e.0));
+            w.denied.iter_mut().for_each(re);
             w.dirs.iter_mut().for_each(re);
             if real.is_empty() {
                 w.dirs.insert(0, prefix.clone());
             }
         }
         w.files.sort_unstable();
+        denied.append(&mut w.denied);
         problems.extend(w.errs.iter().map(|(rel, e)| Problem::new(None, "index", rel, e.as_str())));
         owner.extend(std::iter::repeat_n(k, w.files.len()));
         dirs.extend(w.dirs);
@@ -372,6 +457,10 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resu
         bases.push(base);
         names.push((prefix, real));
     }
+    if !denied.is_empty() && !skip_denied {
+        return Ok(Report { denied, secs: t0.elapsed().as_secs_f64(), ..Default::default() });
+    }
+    problems.extend(denied.iter().map(|d| Problem::new(None, "index", d, "access denied, skipped")));
     let files: Files = Arc::new(files);
     let total: u64 = files.iter().map(|f| f.1).sum();
     p.total.store(total, Relaxed);
@@ -409,7 +498,7 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resu
         let rel = &files[i].0;
         *p.current.lock().unwrap() = rel.clone();
         let (prefix, real) = &names[owner[i]];
-        let mut f = File::open(join(&bases[owner[i]], &to_src(rel, real, prefix)))?;
+        let mut f = open_src(&join(&bases[owner[i]], &to_src(rel, real, prefix)))?;
         if have[i] {
             copied[i].set(pump(&mut f, buf, p, |_| Ok(()))?).ok();
             return Ok(());
@@ -530,7 +619,7 @@ fn finish(files: Files, hashes: Vec<Option<Hash>>, mut problems: Vec<Problem>, e
     let state = p.state.get().map_or(vec![], |v| v.iter().map(|s| s.load(Relaxed)).collect());
     let cancelled = p.cancelled();
     *p.phase.lock().unwrap() = Phase::Done;
-    Report { files, hashes, state, problems, extra, skipped: 0, verified: verify && !cancelled, cancelled, secs: t0.elapsed().as_secs_f64() }
+    Report { files, hashes, state, problems, extra, skipped: 0, verified: verify && !cancelled, cancelled, denied: vec![], secs: t0.elapsed().as_secs_f64() }
 }
 
 pub fn human(b: u64) -> String {
@@ -572,7 +661,7 @@ mod tests {
         fs::write(src.join("a/b/big.bin"), vec![7u8; 3 * BUF + 123]).unwrap();
         let dst = tmp.join("dst");
         let t = Target::Local(dst.clone());
-        let r = run(&[src.clone()], &t, 4, true, false, &Progress::default()).unwrap();
+        let r = run(&[src.clone()], &t, 4, true, false, false, &Progress::default()).unwrap();
         assert!(r.ok(), "{:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         assert_eq!(r.files.len(), 2);
         assert_eq!(r.count(st::VERIFIED), (2, 3 * BUF as u64 + 128));
@@ -603,7 +692,7 @@ mod tests {
         }
         let srcs: Vec<PathBuf> = ["one", "two", "three"].iter().flat_map(|d| [tmp.join(d).join("XXX"), tmp.join(d).join("a.txt")]).collect();
         let dst = tmp.join("dst");
-        let r = run(&srcs, &Target::Local(dst.clone()), 2, true, false, &Progress::default()).unwrap();
+        let r = run(&srcs, &Target::Local(dst.clone()), 2, true, false, false, &Progress::default()).unwrap();
         assert!(r.ok(), "{:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         for (name, file, body) in [("XXX", "a.txt", "first"), ("XXX (2)", "a (2).txt", "second"), ("XXX (3)", "a (3).txt", "third")] {
             assert_eq!(fs::read_to_string(dst.join(name).join("sub/f.txt")).unwrap(), body);
@@ -644,7 +733,7 @@ mod tests {
         let dst = tmp.join("dst");
         let p = Progress::default();
         p.cancel.store(true, Relaxed);
-        let r = run(&[src], &Target::Local(dst.clone()), 2, true, false, &p).expect("cancel must not be an error");
+        let r = run(&[src], &Target::Local(dst.clone()), 2, true, false, false, &p).expect("cancel must not be an error");
         assert!(r.cancelled && !r.ok() && r.problems.is_empty());
         assert_eq!(r.verdict(), "Cancelled");
         assert!(!dst.exists(), "nothing may be written after a stop");
@@ -669,7 +758,7 @@ mod tests {
             }
             w.cancel.store(true, Relaxed);
         });
-        let r = run(&[src], &Target::Local(dst.clone()), 1, true, false, &p).unwrap();
+        let r = run(&[src], &Target::Local(dst.clone()), 1, true, false, false, &p).unwrap();
         watcher.join().unwrap();
         assert!(r.cancelled, "copy finished before the stop landed, test proved nothing");
         assert!(!r.verified);
@@ -687,6 +776,56 @@ mod tests {
         fs::remove_dir_all(&tmp).unwrap();
     }
 
+    #[cfg(windows)]
+    #[test]
+    fn access_denied_is_found_before_copying() {
+        struct Unlock(PathBuf);
+        impl Drop for Unlock {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("icacls").arg(&self.0).args(["/reset", "/T", "/C", "/Q"]).output();
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+        let tmp = tmp("denied");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("sealed")).unwrap();
+        fs::write(src.join("ok.txt"), "fine").unwrap();
+        fs::write(src.join("locked.txt"), "secret").unwrap();
+        fs::write(src.join("sealed/inner.txt"), "hidden").unwrap();
+        let _guard = Unlock(tmp.clone());
+        for p in [src.join("locked.txt"), src.join("sealed")] {
+            let o = std::process::Command::new("icacls").arg(&p).args(["/deny", "*S-1-1-0:(R)"]).output().unwrap();
+            assert!(o.status.success(), "{}", String::from_utf8_lossy(&o.stdout));
+        }
+        let dst = tmp.join("dst");
+        let t = Target::Local(dst.clone());
+        if is_admin() {
+            let r = run(std::slice::from_ref(&src), &t, 2, true, false, false, &Progress::default()).unwrap();
+            assert!(r.ok() && r.denied.is_empty(), "backup privilege must read denied files: {:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+            assert_eq!(fs::read_to_string(dst.join("src/locked.txt")).unwrap(), "secret");
+            return;
+        }
+        assert_eq!(File::open(src.join("locked.txt")).unwrap_err().kind(), io::ErrorKind::PermissionDenied);
+
+        let r = run(std::slice::from_ref(&src), &t, 2, true, false, false, &Progress::default()).unwrap();
+        let mut denied = r.denied.clone();
+        denied.sort();
+        assert_eq!(denied, ["src/locked.txt", "src/sealed"]);
+        assert!(!r.ok() && !r.cancelled && r.files.is_empty());
+        assert!(r.verdict().contains("administrator"), "{}", r.verdict());
+        assert!(!dst.exists(), "nothing may be copied before the user decides");
+
+        let r = run(std::slice::from_ref(&src), &t, 2, true, false, true, &Progress::default()).unwrap();
+        assert!(r.denied.is_empty());
+        assert_eq!(r.count(st::VERIFIED).0, 1);
+        assert_eq!(fs::read_to_string(dst.join("src/ok.txt")).unwrap(), "fine");
+        assert!(!dst.join("src/locked.txt").exists());
+        let mut paths: Vec<&str> = r.problems.iter().map(|p| p.path.as_str()).collect();
+        paths.sort();
+        assert_eq!(paths, ["src/locked.txt", "src/sealed"], "each denied path listed once");
+        assert!(r.problems.iter().all(|p| p.stage == "index" && p.err == "access denied, skipped"));
+    }
+
     #[test]
     fn resume_copies_only_missing() {
         let tmp = tmp("resume");
@@ -700,7 +839,7 @@ mod tests {
         fs::write(dst.join("src/same.txt"), "aaaa").unwrap();
         fs::write(dst.join("src/short.txt"), "cc").unwrap();
         fs::write(dst.join("src/bad.txt"), "dddX").unwrap();
-        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, false, true, &Progress::default()).unwrap();
+        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, false, true, false, &Progress::default()).unwrap();
         assert_eq!(r.skipped, 2);
         assert_eq!(fs::read(dst.join("src/missing.txt")).unwrap(), b"bbbb");
         assert_eq!(fs::read(dst.join("src/short.txt")).unwrap(), b"cccc");
@@ -725,7 +864,7 @@ mod tests {
             return;
         }
         let dst = tmp.join("dst");
-        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, true, false, &Progress::default()).unwrap();
+        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, true, false, false, &Progress::default()).unwrap();
         fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r.count(st::VERIFIED).0, 1);
         assert_eq!(r.count(st::FAILED).0, 1);

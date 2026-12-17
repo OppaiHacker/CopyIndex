@@ -4,7 +4,7 @@ use std::time::Duration;
 
 const USAGE: &str = "CopyIndex: indexed file copy with BLAKE3 verification
 
-Usage: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume]
+Usage: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume] [--skip-denied]
        copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 
 DEST:
@@ -13,17 +13,18 @@ DEST:
   sftp://user:pass@host:22/path    SSH (no password: ssh-agent; key: ?key=C:\\id_ed25519)
   ftp://user:pass@host/path        FTP
 
--j N         parallel transfers (default: automatic from CPU cores and RAM)
---no-verify  skip verification after copying
---resume     index the destination, copy only what is missing or has another size, then verify everything
---verify     check an earlier copy again against the hashes in its log folder
+-j N           parallel transfers (default: automatic from CPU cores and RAM)
+--no-verify    skip verification after copying
+--resume       index the destination, copy only what is missing or has another size, then verify everything
+--skip-denied  copy what is readable and list files that need administrator rights as problems
+--verify       check an earlier copy again against the hashes in its log folder
 
 Every run writes a log folder (summary, index, BLAKE3 hashes, problems) to Desktop\\CopyIndex.";
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![];
-    let (mut threads, mut verify, mut again, mut resume) = (0usize, true, false, false);
+    let (mut threads, mut verify, mut again, mut resume, mut skip_denied) = (0usize, true, false, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
@@ -31,6 +32,7 @@ fn main() {
             "--no-verify" => verify = false,
             "--verify" => again = true,
             "--resume" => resume = true,
+            "--skip-denied" => skip_denied = true,
             "-h" | "--help" => die(USAGE),
             _ => pos.push(a.clone()),
         }
@@ -48,7 +50,7 @@ fn main() {
     let res = std::thread::scope(|s| {
         let job = s.spawn(|| match old {
             Some((files, hashes, _)) => copyindex::reverify(files, hashes, &target, threads, &p),
-            None => copyindex::run(&srcs, &target, threads, verify, resume, &p),
+            None => copyindex::run(&srcs, &target, threads, verify, resume, skip_denied, &p),
         });
         while !job.is_finished() {
             std::thread::sleep(Duration::from_millis(250));
@@ -71,6 +73,17 @@ fn main() {
         Err(e) => {
             eprintln!("ERROR: {e}");
             2
+        }
+        Ok(r) if !r.denied.is_empty() => {
+            eprintln!("Access denied, nothing was copied:");
+            for d in r.denied.iter().take(20) {
+                eprintln!("  {d}");
+            }
+            if r.denied.len() > 20 {
+                eprintln!("  and {} more", r.denied.len() - 20);
+            }
+            eprintln!("Run copyindex as administrator to copy them too, or add --skip-denied to copy the rest.");
+            3
         }
         Ok(r) => {
             for x in &r.extra {

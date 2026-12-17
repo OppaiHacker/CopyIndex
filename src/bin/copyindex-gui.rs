@@ -276,16 +276,36 @@ impl App {
         self.job = Some((h, Instant::now()));
     }
 
-    fn start(&mut self) {
+    fn start(&mut self, skip_denied: bool) {
         let srcs: Vec<PathBuf> = self.sel.iter().filter(|e| !e.path.ancestors().skip(1).any(|a| has(&self.sel, a))).map(|e| e.path.clone()).collect();
         let from = srcs.iter().map(|s| s.display().to_string()).collect();
         let (threads, verify, resume) = (self.threads, self.verify, self.resume);
-        self.launch("copy", from, move |t, p| copyindex::run(&srcs, t, threads, verify, resume, p));
+        self.launch("copy", from, move |t, p| copyindex::run(&srcs, t, threads, verify, resume, skip_denied, p));
     }
 
     fn verify_again(&mut self, files: Files, hashes: Vec<Option<Hash>>, from: String) {
         let threads = self.threads;
         self.launch("verify", vec![from], move |t, p| copyindex::reverify(files, hashes, t, threads, p));
+    }
+
+    fn restart_as_admin(&self) -> Result<(), String> {
+        let mut args: Vec<String> = self.sel.iter().map(|e| quote_arg(&e.path.to_string_lossy())).collect();
+        if self.kind == Kind::Local && !self.local.trim().is_empty() {
+            args.push("--dest".into());
+            args.push(quote_arg(self.local.trim()));
+        }
+        let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+        let wide = |s: &str| s.encode_utf16().chain([0]).collect::<Vec<u16>>();
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn ShellExecuteW(hwnd: *mut std::ffi::c_void, op: *const u16, file: *const u16, params: *const u16, dir: *const u16, show: i32) -> isize;
+        }
+        let (op, file, params) = (wide("runas"), wide(&exe.to_string_lossy()), wide(&args.join(" ")));
+        let r = unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), file.as_ptr(), params.as_ptr(), std::ptr::null(), 1) };
+        if r <= 32 {
+            return Err("Administrator rights were not granted".into());
+        }
+        std::process::exit(0)
     }
 
     fn verify_last(&mut self) {
@@ -532,7 +552,7 @@ impl App {
             }
         } else {
             if cta(ui, &if n == 0 { "Select what to copy".into() } else { format!("Copy {n} {}", plural(n, "item", "items")) }, ACCENT, ON_ACCENT, n > 0) {
-                self.start();
+                self.start(false);
             }
             ui.vertical_centered(|ui| {
                 if link(ui, "Check an earlier copy from its log folder").clicked() {
@@ -571,7 +591,7 @@ impl App {
                 Some(Act::Details) => self.popup = true,
                 Some(Act::Again) => self.verify_last(),
                 Some(Act::Log) => open_log(self.log.as_ref()),
-                None => {}
+                _ => {}
             }
         }
     }
@@ -625,6 +645,7 @@ impl App {
         ui.horizontal(|ui| {
             let title = match (&self.result, ph) {
                 (Some(Err(_)), _) => "Stopped by an error",
+                (Some(Ok(r)), _) if !r.denied.is_empty() => "Needs administrator",
                 (Some(Ok(r)), _) if r.cancelled => "Cancelled",
                 (Some(Ok(_)), _) if verify_job => "Check finished",
                 (Some(Ok(_)), _) => "Copy finished",
@@ -656,6 +677,7 @@ impl App {
 
         let done_h = match &self.result {
             None => 0.0,
+            Some(Ok(r)) if !r.denied.is_empty() => 150.0 + 22.0 * r.denied.len().min(7) as f32,
             Some(Ok(r)) if !r.problems.is_empty() => {
                 let causes = (self.view.as_ref().map_or(1, |v| v.causes.len()) + 1).min(6) as f32;
                 let files = r.problems.len().min(8) as f32;
@@ -700,6 +722,26 @@ impl App {
                     ui.label(RichText::new(r.verdict()).family(semi()).size(15.0).color(verdict_color(r)));
                     ui.label(RichText::new(format!("{} in {}", human(r.bytes()), dur(r.secs as u64))).monospace().color(MUTED));
                 });
+                if !r.denied.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("Windows refused access to these. Restart CopyIndex as administrator to copy them, or copy everything else and list them as problems.").color(TEXT2));
+                    ui.add_space(6.0);
+                    for d in r.denied.iter().take(6) {
+                        ui.label(RichText::new(d).monospace().color(TEXT));
+                    }
+                    if r.denied.len() > 6 {
+                        ui.label(RichText::new(format!("and {} more", r.denied.len() - 6)).color(MUTED));
+                    }
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        if !copyindex::is_admin() && ui.add(Button::new(RichText::new("Restart as administrator").color(ON_ACCENT)).fill(ACCENT)).clicked() {
+                            act = Some(Act::Admin);
+                        }
+                        if ui.button("Copy without them").clicked() {
+                            act = Some(Act::Skip);
+                        }
+                    });
+                }
                 if let Some(line) = unverified_note(r) {
                     ui.label(RichText::new(line).color(TEXT2));
                 }
@@ -725,12 +767,20 @@ impl App {
         match act {
             Some(Act::Again) => self.verify_last(),
             Some(Act::Log) => open_log(self.log.as_ref()),
+            Some(Act::Skip) => self.start(true),
+            Some(Act::Admin) => {
+                if let Err(e) = self.restart_as_admin() {
+                    self.result = Some(Err(e));
+                }
+            }
             _ => {}
         }
     }
 }
 
 enum Act {
+    Admin,
+    Skip,
     Details,
     Again,
     Log,
@@ -1263,6 +1313,11 @@ fn github_icon(ctx: &egui::Context) -> egui::TextureHandle {
     t
 }
 
+fn quote_arg(a: &str) -> String {
+    let tail = a.len() - a.trim_end_matches('\\').len();
+    format!("\"{a}{}\"", "\\".repeat(tail))
+}
+
 fn issue_url() -> String {
     let body = format!("CopyIndex v{VERSION}\n\nWhat happened:\n\nWhat you expected:\n\nSteps to reproduce:\n");
     format!("https://github.com/{REPO}/issues/new?body={}", percent_encoding::utf8_percent_encode(&body, percent_encoding::NON_ALPHANUMERIC))
@@ -1365,7 +1420,7 @@ fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, end: Option<Color3
 fn end_tone(result: &Option<Result<Report, String>>) -> Option<Color32> {
     match result {
         Some(Err(_)) => Some(BAD),
-        Some(Ok(r)) if r.cancelled => Some(WARN),
+        Some(Ok(r)) if r.cancelled || !r.denied.is_empty() => Some(WARN),
         _ => None,
     }
 }
@@ -1870,7 +1925,14 @@ fn main() -> eframe::Result {
             style(&cc.egui_ctx);
             let upd = Arc::new(Mutex::new(Upd::Idle));
             check_update(upd.clone());
-            let sel: Vec<Entry> = std::env::args_os().skip(1).filter_map(|a| entry(std::path::absolute(a).ok()?)).collect();
+            let (mut sel, mut dest, mut args) = (vec![], String::new(), std::env::args_os().skip(1));
+            while let Some(a) = args.next() {
+                if a == "--dest" {
+                    dest = args.next().map(|d| d.to_string_lossy().into_owned()).unwrap_or_default();
+                } else if let Some(e) = std::path::absolute(&a).ok().and_then(entry) {
+                    sel.push(e);
+                }
+            }
             let mut br = Browser::new(cc.egui_ctx.clone());
             if let Some(e) = sel.first() {
                 br.go(e.path.parent().map(Path::to_path_buf));
@@ -1879,7 +1941,7 @@ fn main() -> eframe::Result {
                 br,
                 sel,
                 kind: Kind::Local,
-                local: String::new(),
+                local: dest,
                 host: String::new(),
                 port: String::new(),
                 user: String::new(),
@@ -1922,6 +1984,37 @@ mod tests {
         assert_eq!(end_tone(&Some(Err("boom".into()))), Some(BAD));
         assert_eq!(end_tone(&Some(Ok(Report { cancelled: true, ..Default::default() }))), Some(WARN));
         assert_eq!(end_tone(&Some(Ok(Report::default()))), None);
+    }
+
+    #[test]
+    fn end_tone_marks_denied() {
+        assert_eq!(end_tone(&Some(Ok(Report { denied: vec!["x".into()], ..Default::default() }))), Some(WARN));
+    }
+
+    #[test]
+    fn admin_restart_args_survive_windows_parsing() {
+        #[link(name = "shell32")]
+        unsafe extern "system" {
+            fn CommandLineToArgvW(cmd: *const u16, n: *mut i32) -> *mut *mut u16;
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LocalFree(p: *mut std::ffi::c_void) -> *mut std::ffi::c_void;
+        }
+        let orig = [r"E:\", r"C:\Program Files\My App", r"\\server\share\dir\", "D:\\a b\\\\", r"C:\x"];
+        let line = std::iter::once("app.exe".to_string()).chain(orig.iter().map(|a| quote_arg(a))).collect::<Vec<_>>().join(" ");
+        let wide: Vec<u16> = line.encode_utf16().chain([0]).collect();
+        let mut n = 0;
+        let argv = unsafe { CommandLineToArgvW(wide.as_ptr(), &mut n) };
+        let parsed: Vec<String> = (1..n as usize)
+            .map(|i| unsafe {
+                let p = *argv.add(i);
+                let len = (0..).take_while(|&k| *p.add(k) != 0).count();
+                String::from_utf16_lossy(std::slice::from_raw_parts(p, len))
+            })
+            .collect();
+        unsafe { LocalFree(argv.cast()) };
+        assert_eq!(parsed, orig, "{line}");
     }
 
     #[test]

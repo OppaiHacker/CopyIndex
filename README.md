@@ -30,6 +30,8 @@ Every run writes a folder to `Desktop\CopyIndex\<date time> copy` (or `verify`):
 
 **Copy only what is missing** (`--resume`) continues an earlier copy into the same destination. CopyIndex indexes the sources and the destination. A file that is already in the destination with the same size is not copied again, but its source is hashed. Missing files and files with a different size are copied. At the end the whole destination is indexed and every file is compared by size and BLAKE3 hash, including the files that were skipped.
 
+**Access denied.** Before anything is copied, CopyIndex checks that every file and folder can be read. If Windows refuses access to some of them, nothing is copied and the app lists them, with **Restart as administrator** and **Copy without them**. Run as administrator, CopyIndex reads files with backup rights, like `robocopy /B`, so it can copy files whose permissions lock out even administrators. Windows does not allow dragging files from Explorer into an app running as administrator, so select them in the app instead.
+
 **Verify again** reads the destination again and compares it with the hashes of a run, so a copy can be checked days later. In the app, use **Verify again** after a run, or **Check an earlier copy from its log folder**.
 
 ## Destinations
@@ -71,7 +73,7 @@ New drives, including BitLocker drives after unlocking, appear in the list autom
 ### Command line
 
 ```
-copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume]
+copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume] [--skip-denied]
 copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 ```
 
@@ -83,7 +85,7 @@ copyindex C:\Data sftp://user@host/srv/backup?key=C:\Users\me\.ssh\id_ed25519
 copyindex --verify "%USERPROFILE%\Desktop\CopyIndex\2026-12-17 14-30-05 copy" E:\Backup
 ```
 
-A source folder `C:\Data` is copied to `<DEST>\Data`. Exit codes: `0` success, `1` verification found problems, `2` error.
+A source folder `C:\Data` is copied to `<DEST>\Data`. If some sources cannot be read, nothing is copied: run it from an administrator terminal, or add `--skip-denied` to copy the rest and list them as problems. Exit codes: `0` success, `1` verification found problems, `2` error, `3` access denied.
 
 ## Building from source
 

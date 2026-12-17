@@ -332,39 +332,69 @@ impl App {
             let (r, _) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::hover());
             mark(ui.painter(), r.center());
             ui.label(RichText::new("CopyIndex").family(semi()).size(18.0).color(TEXT));
-            ui.label(RichText::new("indexed copy with BLAKE3 verification").color(MUTED));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                ui.label(RichText::new(format!("v{VERSION}")).monospace().color(MUTED));
-                let u = self.upd.lock().unwrap().clone();
-                match u {
-                    Upd::New(v) => {
-                        if ui.add(Button::new(RichText::new(format!("Update to v{v}")).color(ON_ACCENT)).fill(ACCENT)).clicked() {
-                            install(self.upd.clone());
-                        }
-                    }
-                    Upd::Busy(s) => {
-                        ui.label(RichText::new(s).color(TEXT2));
-                        ui.add(egui::Spinner::new().size(14.0).color(MUTED));
-                    }
-                    Upd::Current => {
-                        if installed() && link(ui, "Repair install").clicked() {
-                            install(self.upd.clone());
-                        }
-                        ui.label(RichText::new("Up to date").color(MUTED));
-                    }
-                    Upd::Err(e) => {
-                        if link(ui, "Check for updates").on_hover_text(e).clicked() {
-                            check_update(self.upd.clone());
-                        }
-                    }
-                    Upd::Idle => {
-                        if link(ui, "Check for updates").clicked() {
-                            check_update(self.upd.clone());
-                        }
-                    }
+                if icon_button(ui, &github_icon(ui.ctx())).on_hover_text("CopyIndex on GitHub").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{REPO}")));
                 }
+                if link(ui, "Report a problem").on_hover_text("Opens a new issue on GitHub").clicked() {
+                    ui.ctx().open_url(egui::OpenUrl::new_tab(issue_url()));
+                }
+                vsep(ui);
+                self.update_status(ui);
             });
         });
+    }
+
+    fn update_status(&mut self, ui: &mut Ui) {
+        let version = || RichText::new(format!("v{VERSION}")).monospace().color(MUTED);
+        let u = self.upd.lock().unwrap().clone();
+        match u {
+            Upd::New(v) => {
+                ui.label(version());
+                if ui.add(Button::new(RichText::new(format!("Update to v{v}")).color(ON_ACCENT)).fill(ACCENT)).clicked() {
+                    install(self.upd.clone());
+                }
+            }
+            Upd::Busy(s) => {
+                ui.label(version());
+                ui.add(egui::Spinner::new().size(14.0).color(MUTED));
+                ui.label(RichText::new(s).color(TEXT2));
+            }
+            Upd::Current => {
+                let upd = self.upd.clone();
+                ui.menu_button(RichText::new(format!("v{VERSION}")).monospace().color(TEXT2), |ui| {
+                    ui.label(RichText::new("Up to date").color(MUTED));
+                    if ui.button("Check again").clicked() {
+                        check_update(upd.clone());
+                        ui.close();
+                    }
+                    if installed() && ui.button("Repair install").clicked() {
+                        install(upd.clone());
+                        ui.close();
+                    }
+                    if ui.button("Release notes").clicked() {
+                        ui.ctx().open_url(egui::OpenUrl::new_tab(format!("https://github.com/{REPO}/releases")));
+                        ui.close();
+                    }
+                })
+                .response
+                .on_hover_text("Up to date");
+                dot(ui, ACCENT);
+            }
+            Upd::Err(e) => {
+                ui.label(version());
+                if link(ui, "Check for updates").on_hover_text(e).clicked() {
+                    check_update(self.upd.clone());
+                }
+                dot(ui, WARN);
+            }
+            Upd::Idle => {
+                ui.label(version());
+                if link(ui, "Check for updates").clicked() {
+                    check_update(self.upd.clone());
+                }
+            }
+        }
     }
 
     fn side(&mut self, ui: &mut Ui, running: bool) {
@@ -475,10 +505,20 @@ impl App {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let (auto, buf) = copyindex::tune(0);
                         let ram = copyindex::total_ram().map_or("unknown".into(), human);
-                        ui.add(egui::DragValue::new(&mut self.threads).range(0..=32).speed(0.1).custom_formatter(move |n, _| if n == 0.0 { format!("Auto ({auto})") } else { format!("{n}") }))
-                            .on_hover_text(format!("0 = automatic: {auto} transfers with {} buffers each, from {} CPU threads and {ram} RAM", human(buf as u64), std::thread::available_parallelism().map_or(0, |n| n.get())));
+                        let on = self.threads == 0;
+                        let why = format!("Automatic: {auto} transfers with {} buffers each, from {} CPU threads and {ram} RAM", human(buf as u64), std::thread::available_parallelism().map_or(0, |n| n.get()));
+                        if ui.selectable_label(on, "Auto").on_hover_text(why).clicked() {
+                            self.threads = if on { auto } else { 0 };
+                        }
+                        ui.label(RichText::new(if on { auto } else { self.threads }.to_string()).monospace().color(MUTED));
                     });
                 });
+                if self.threads != 0 {
+                    ui.scope(|ui| {
+                        ui.spacing_mut().slider_width = ui.available_width();
+                        ui.add(egui::Slider::new(&mut self.threads, 1..=32).show_value(false));
+                    });
+                }
                 toggle(ui, &mut self.verify, "Verify hashes after copying");
                 toggle(ui, &mut self.resume, "Copy only what is missing in the destination");
             });
@@ -509,7 +549,7 @@ impl App {
                 ui.add_space((1.0 - fade_p) * 8.0);
                 let seal = matches!(&self.result, Some(Ok(r)) if r.verified && r.ok());
                 let steps = steps_of(self.what, self.verify || self.resume);
-                let (rect, open) = progress_card(ui, &self.progress, self.phase_start.1, running, steps, seal);
+                let (rect, open) = progress_card(ui, &self.progress, self.phase_start.1, running, end_tone(&self.result), steps, seal);
                 self.mini = rect;
                 if std::mem::take(&mut self.reveal) {
                     ui.scroll_to_rect(rect, Some(Align::Min));
@@ -596,7 +636,7 @@ impl App {
             };
             ui.label(RichText::new(title).family(semi()).size(20.0).color(TEXT));
             ui.add_space(12.0);
-            steps(ui, &p, ph, running, steps_of(self.what, self.verify || self.resume));
+            steps(ui, &p, ph, running, end_tone(&self.result), steps_of(self.what, self.verify || self.resume));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(if running { "Minimize" } else { "Close" }).on_hover_text("Esc").clicked() {
                     self.minimize();
@@ -641,7 +681,7 @@ impl App {
                 }
             }
         };
-        file_map(ui, map, &p, flash, &tip);
+        file_map(ui, map, &p, running, end_tone(result), flash, &tip);
 
         let Some(res) = &self.result else { return };
         ui.add_space(14.0);
@@ -1189,6 +1229,45 @@ fn link(ui: &mut Ui, t: &str) -> egui::Response {
     ui.add(Button::new(RichText::new(t).color(TEXT2)).frame(false))
 }
 
+fn dot(ui: &mut Ui, c: Color32) {
+    let (r, _) = ui.allocate_exact_size(vec2(8.0, 8.0), Sense::hover());
+    ui.painter().circle_filled(r.center(), 3.0, c);
+}
+
+fn vsep(ui: &mut Ui) {
+    let (r, _) = ui.allocate_exact_size(vec2(9.0, 16.0), Sense::hover());
+    ui.painter().vline(r.center().x, r.y_range(), Stroke::new(1.0, LINE));
+}
+
+fn icon_button(ui: &mut Ui, tex: &egui::TextureHandle) -> egui::Response {
+    let (r, resp) = ui.allocate_exact_size(vec2(28.0, 28.0), Sense::click());
+    let resp = resp.on_hover_cursor(egui::CursorIcon::PointingHand);
+    let hot = resp.hovered() || resp.has_focus();
+    if hot {
+        ui.painter().rect_filled(r, 8.0, HOVER);
+    }
+    let uv = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
+    ui.painter().image(tex.id(), Rect::from_center_size(r.center(), vec2(18.0, 18.0)), uv, if hot { TEXT } else { TEXT2 });
+    resp
+}
+
+fn github_icon(ctx: &egui::Context) -> egui::TextureHandle {
+    let key = id("github_icon");
+    if let Some(t) = ctx.data(|d| d.get_temp::<egui::TextureHandle>(key)) {
+        return t;
+    }
+    let png = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/github.png")).expect("github.png");
+    let img = egui::ColorImage::from_rgba_unmultiplied([png.width as usize, png.height as usize], &png.rgba);
+    let t = ctx.load_texture("github", img, egui::TextureOptions::LINEAR.with_mipmap_mode(Some(egui::TextureFilter::Linear)));
+    ctx.data_mut(|d| d.insert_temp(key, t.clone()));
+    t
+}
+
+fn issue_url() -> String {
+    let body = format!("CopyIndex v{VERSION}\n\nWhat happened:\n\nWhat you expected:\n\nSteps to reproduce:\n");
+    format!("https://github.com/{REPO}/issues/new?body={}", percent_encoding::utf8_percent_encode(&body, percent_encoding::NON_ALPHANUMERIC))
+}
+
 fn card(ui: &mut Ui, add: impl FnOnce(&mut Ui)) -> Rect {
     egui::Frame::new().fill(SURFACE).stroke(Stroke::new(1.0, LINE)).corner_radius(CornerRadius::same(8)).inner_margin(Margin::same(20)).show(ui, |ui| {
         ui.set_width(ui.available_width());
@@ -1254,7 +1333,7 @@ fn steps_of(what: &str, verify: bool) -> &'static [(Phase, &'static str)] {
     }
 }
 
-fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, list: &[(Phase, &str)]) {
+fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, end: Option<Color32>, list: &[(Phase, &str)]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
         for (i, &(step, name)) in list.iter().enumerate() {
@@ -1276,11 +1355,19 @@ fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, list: &[(Phase, &s
                     arc(ui.painter(), c, 6.0, -std::f32::consts::FRAC_PI_2, -std::f32::consts::FRAC_PI_2 + f * std::f32::consts::TAU, Stroke::new(2.0, ACCENT));
                 }
             } else {
-                ui.painter().circle_filled(c, 4.0, if done { ACCENT } else if cur { TEXT } else { LINE });
+                ui.painter().circle_filled(c, 4.0, if done { ACCENT } else if cur { end.unwrap_or(TEXT) } else { LINE });
             }
             ui.label(RichText::new(name).color(if cur { TEXT } else if done { TEXT2 } else { MUTED }));
         }
     });
+}
+
+fn end_tone(result: &Option<Result<Report, String>>) -> Option<Color32> {
+    match result {
+        Some(Err(_)) => Some(BAD),
+        Some(Ok(r)) if r.cancelled => Some(WARN),
+        _ => None,
+    }
 }
 
 fn arc(p: &Painter, c: Pos2, r: f32, from: f32, to: f32, s: Stroke) {
@@ -1375,7 +1462,8 @@ fn legend(ui: &mut Ui, tally: &[(usize, u64); 6], known: bool) {
     });
 }
 
-fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(&mut Ui, usize)) {
+fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, running: bool, end: Option<Color32>, fl: &mut Flash, tip: &dyn Fn(&mut Ui, usize)) {
+    let left = end.map_or(WAIT, |e| WAIT.lerp_to_gamma(e, 0.4));
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let (list, states) = (p.list.get(), p.state.get());
     let n = list.map_or(p.files.load(Relaxed), |l| l.len());
@@ -1427,7 +1515,11 @@ fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(
                         break;
                     }
                     let mut col = match states {
-                        Some(s) => state_look(s[i].load(Relaxed)).0,
+                        Some(s) => match s[i].load(Relaxed) {
+                            st::WAITING if !running => left,
+                            v => state_look(v).0,
+                        },
+                        None if !running => left,
                         None if calm() => WAIT,
                         None => WAIT.lerp_to_gamma(EDGE, (((c + r) as f32 * 0.06 - now * 2.5).sin() * 0.5 + 0.5).powi(8)),
                     };
@@ -1455,7 +1547,7 @@ fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(
             }
         });
     });
-    if flashing || states.is_none() {
+    if flashing || (states.is_none() && running) {
         ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
@@ -1556,12 +1648,12 @@ fn open_log(log: Option<&Result<PathBuf, String>>) {
     }
 }
 
-fn progress_card(ui: &mut Ui, p: &Progress, since: Instant, running: bool, list: &[(Phase, &str)], seal: bool) -> (Rect, bool) {
+fn progress_card(ui: &mut Ui, p: &Progress, since: Instant, running: bool, end: Option<Color32>, list: &[(Phase, &str)], seal: bool) -> (Rect, bool) {
     let ph = *p.phase.lock().unwrap();
     let mut open = false;
     let rect = card(ui, |ui| {
         ui.horizontal(|ui| {
-            steps(ui, p, ph, running, list);
+            steps(ui, p, ph, running, end, list);
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if link(ui, "Show files").clicked() {
                     open = true;
@@ -1818,4 +1910,42 @@ fn main() -> eframe::Result {
 
 fn id(k: impl std::hash::Hash + std::fmt::Debug) -> Id {
     Id::NULL.with(k)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn end_tone_marks_error_and_cancel() {
+        assert_eq!(end_tone(&None), None);
+        assert_eq!(end_tone(&Some(Err("boom".into()))), Some(BAD));
+        assert_eq!(end_tone(&Some(Ok(Report { cancelled: true, ..Default::default() }))), Some(WARN));
+        assert_eq!(end_tone(&Some(Ok(Report::default()))), None);
+    }
+
+    #[test]
+    fn issue_link_carries_version() {
+        let u = issue_url();
+        assert!(u.starts_with(&format!("https://github.com/{REPO}/issues/new?body=")));
+        assert!(u.contains(&format!("CopyIndex%20v{}", VERSION.replace('.', "%2E"))), "{u}");
+        assert!(!u[u.find('?').unwrap()..].contains(' ') && !u.contains('\n'));
+    }
+
+    #[test]
+    fn versions_compare_numerically() {
+        assert!(ver("0.10.0") > ver("0.9.9"));
+        assert!(ver("1.0") > ver("0.99.99"));
+        assert_eq!(ver(VERSION).len(), 3);
+        assert!(ver(VERSION) > ver("0.4.0"));
+    }
+
+    #[test]
+    fn github_icon_is_a_white_mask() {
+        let png = eframe::icon_data::from_png_bytes(include_bytes!("../../assets/github.png")).unwrap();
+        assert_eq!((png.width, png.height), (64, 64));
+        let alpha: Vec<u8> = png.rgba.chunks(4).map(|p| p[3]).collect();
+        assert!(alpha.contains(&0) && alpha.contains(&255));
+        assert!(png.rgba.chunks(4).filter(|p| p[3] > 0).all(|p| p[0] == 255 && p[1] == 255 && p[2] == 255));
+    }
 }

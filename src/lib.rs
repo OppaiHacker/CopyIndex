@@ -137,6 +137,7 @@ impl fmt::Display for Problem {
     }
 }
 
+#[derive(Default)]
 pub struct Report {
     pub files: Files,
     pub hashes: Vec<Option<Hash>>,
@@ -180,6 +181,30 @@ impl Report {
             format!("{n} files copied, not verified")
         }
     }
+}
+
+fn unique(name: &str, taken: &[(String, String)], is_file: bool) -> String {
+    let (stem, ext) = match name.rfind('.') {
+        Some(i) if is_file && i > 0 => name.split_at(i),
+        _ => (name, ""),
+    };
+    (2..).map(|n| format!("{stem} ({n}){ext}")).find(|c| !taken.iter().any(|t| &t.0 == c)).unwrap()
+}
+
+fn to_dest(rel: &str, real: &str, prefix: &str) -> String {
+    match (real.is_empty(), rel.is_empty()) {
+        (true, true) => prefix.into(),
+        (true, false) => format!("{prefix}/{rel}"),
+        _ => format!("{prefix}{}", &rel[real.len()..]),
+    }
+}
+
+fn to_src(rel: &str, real: &str, prefix: &str) -> String {
+    if prefix == real {
+        return rel.into();
+    }
+    let rest = &rel[prefix.len()..];
+    if real.is_empty() { rest.trim_start_matches('/').into() } else { format!("{real}{rest}") }
 }
 
 pub fn join(root: &Path, rel: &str) -> PathBuf {
@@ -313,24 +338,39 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resu
 
     p.start(Phase::Index);
     let (mut files, mut dirs, mut owner, mut problems) = (vec![], vec![], vec![], vec![]);
-    let (mut bases, mut prefixes) = (vec![], vec![]);
+    let (mut bases, mut names): (Vec<PathBuf>, Vec<(String, String)>) = (vec![], vec![]);
     for (k, src) in srcs.iter().enumerate() {
         let src = std::path::absolute(src)?;
-        let (base, prefix) = match (src.parent(), src.file_name()) {
+        let (base, real) = match (src.parent(), src.file_name()) {
             (Some(par), Some(name)) => (par.to_path_buf(), name.to_string_lossy().into_owned()),
             _ => (src.clone(), String::new()),
         };
-        if prefixes.contains(&prefix) {
-            return Err(io::Error::other(format!("two sources with the same name: {prefix}")));
+        let mut w = match walk(&base, &real, Some(p)) {
+            Err(_) if p.cancelled() => return Ok(Report { cancelled: true, secs: t0.elapsed().as_secs_f64(), ..Default::default() }),
+            r => r?,
+        };
+        let prefix = if names.iter().any(|n| n.0 == real) {
+            let label = if real.is_empty() { src.to_string_lossy().chars().filter(|c| c.is_alphanumeric()).collect() } else { real.clone() };
+            unique(&label, &names, w.files.len() == 1 && w.dirs.is_empty() && !real.is_empty())
+        } else {
+            real.clone()
+        };
+        if prefix != real {
+            let re = |rel: &mut String| *rel = to_dest(rel, &real, &prefix);
+            w.files.iter_mut().for_each(|f| re(&mut f.0));
+            w.errs.iter_mut().for_each(|e| re(&mut e.0));
+            w.dirs.iter_mut().for_each(re);
+            if real.is_empty() {
+                w.dirs.insert(0, prefix.clone());
+            }
         }
-        let mut w = walk(&base, &prefix, Some(p))?;
         w.files.sort_unstable();
         problems.extend(w.errs.iter().map(|(rel, e)| Problem::new(None, "index", rel, e.as_str())));
         owner.extend(std::iter::repeat_n(k, w.files.len()));
         dirs.extend(w.dirs);
         files.extend(w.files);
         bases.push(base);
-        prefixes.push(prefix);
+        names.push((prefix, real));
     }
     let files: Files = Arc::new(files);
     let total: u64 = files.iter().map(|f| f.1).sum();
@@ -368,7 +408,8 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resu
     let (errs, conn) = parallel(target, threads, &all, p, (st::WAITING, st::COPIED, st::FAILED), |d, buf, i| {
         let rel = &files[i].0;
         *p.current.lock().unwrap() = rel.clone();
-        let mut f = File::open(join(&bases[owner[i]], rel))?;
+        let (prefix, real) = &names[owner[i]];
+        let mut f = File::open(join(&bases[owner[i]], &to_src(rel, real, prefix)))?;
         if have[i] {
             copied[i].set(pump(&mut f, buf, p, |_| Ok(()))?).ok();
             return Ok(());
@@ -549,6 +590,100 @@ mod tests {
         let causes: Vec<String> = r.causes().into_iter().map(|c| c.0).collect();
         assert!(causes.contains(&"verify: content differs (hash mismatch)".to_string()), "{causes:?}");
         assert!(causes.contains(&"verify: size differs".to_string()), "{causes:?}");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn same_name_sources_get_unique_names() {
+        let tmp = tmp("dupe");
+        for (dir, body) in [("one", "first"), ("two", "second"), ("three", "third")] {
+            fs::create_dir_all(tmp.join(dir).join("XXX/sub")).unwrap();
+            fs::write(tmp.join(dir).join("XXX/sub/f.txt"), body).unwrap();
+            fs::write(tmp.join(dir).join("a.txt"), body).unwrap();
+        }
+        let srcs: Vec<PathBuf> = ["one", "two", "three"].iter().flat_map(|d| [tmp.join(d).join("XXX"), tmp.join(d).join("a.txt")]).collect();
+        let dst = tmp.join("dst");
+        let r = run(&srcs, &Target::Local(dst.clone()), 2, true, false, &Progress::default()).unwrap();
+        assert!(r.ok(), "{:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        for (name, file, body) in [("XXX", "a.txt", "first"), ("XXX (2)", "a (2).txt", "second"), ("XXX (3)", "a (3).txt", "third")] {
+            assert_eq!(fs::read_to_string(dst.join(name).join("sub/f.txt")).unwrap(), body);
+            assert_eq!(fs::read_to_string(dst.join(file)).unwrap(), body);
+        }
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn dest_names_map_back_to_sources() {
+        let taken = vec![("XXX".to_string(), String::new()), ("a.txt".into(), String::new()), (".env".into(), String::new()), ("E".into(), String::new())];
+        assert_eq!(unique("XXX", &taken, false), "XXX (2)");
+        assert_eq!(unique("a.txt", &taken, true), "a (2).txt");
+        assert_eq!(unique(".env", &taken, true), ".env (2)");
+        assert_eq!(unique("archive.tar.gz", &taken, false), "archive.tar.gz (2)");
+        let more = [taken.clone(), vec![("XXX (2)".into(), String::new())]].concat();
+        assert_eq!(unique("XXX", &more, false), "XXX (3)");
+        for (real, prefix, rels) in [
+            ("XXX", "XXX (2)", vec!["XXX", "XXX/a", "XXX/sub/b.txt"]),
+            ("a.txt", "a (2).txt", vec!["a.txt"]),
+            ("", "E", vec!["", "a", "dir/b.txt"]),
+        ] {
+            for rel in rels {
+                let d = to_dest(rel, real, prefix);
+                assert!(d == prefix || d.starts_with(&format!("{prefix}/")), "{rel} -> {d}");
+                assert_eq!(to_src(&d, real, prefix), rel);
+            }
+        }
+        assert_eq!(to_src("XXX/a", "XXX", "XXX"), "XXX/a");
+    }
+
+    #[test]
+    fn stop_while_indexing_is_cancel_not_error() {
+        let tmp = tmp("stop-index");
+        let src = tmp.join("src");
+        fs::create_dir_all(src.join("d")).unwrap();
+        fs::write(src.join("d/f.txt"), "x").unwrap();
+        let dst = tmp.join("dst");
+        let p = Progress::default();
+        p.cancel.store(true, Relaxed);
+        let r = run(&[src], &Target::Local(dst.clone()), 2, true, false, &p).expect("cancel must not be an error");
+        assert!(r.cancelled && !r.ok() && r.problems.is_empty());
+        assert_eq!(r.verdict(), "Cancelled");
+        assert!(!dst.exists(), "nothing may be written after a stop");
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
+    #[test]
+    fn stop_while_copying_leaves_rest_untouched() {
+        let tmp = tmp("stop-copy");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        let n = 300;
+        for i in 0..n {
+            fs::write(src.join(format!("{i:03}.bin")), vec![i as u8; 256 * 1024]).unwrap();
+        }
+        let dst = tmp.join("dst");
+        let p = Arc::new(Progress::default());
+        let w = p.clone();
+        let watcher = std::thread::spawn(move || {
+            while w.state.get().is_none_or(|v| v.iter().filter(|s| s.load(Relaxed) == st::COPIED).count() < 3) {
+                std::thread::yield_now();
+            }
+            w.cancel.store(true, Relaxed);
+        });
+        let r = run(&[src], &Target::Local(dst.clone()), 1, true, false, &p).unwrap();
+        watcher.join().unwrap();
+        assert!(r.cancelled, "copy finished before the stop landed, test proved nothing");
+        assert!(!r.verified);
+        let done = r.count(st::COPIED).0;
+        assert!(done >= 3 && done < n, "copied {done} of {n}");
+        assert_eq!(r.count(st::FAILED).0, 0, "a stop must not mark files as failed");
+        assert!(r.problems.is_empty(), "{:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
+        for (i, (rel, size)) in r.files.iter().enumerate() {
+            let f = dst.join(rel);
+            match r.state[i] {
+                st::COPIED => assert_eq!(fs::metadata(&f).unwrap().len(), *size, "{rel}"),
+                _ => assert!(!f.exists(), "half-written {rel} left behind"),
+            }
+        }
         fs::remove_dir_all(&tmp).unwrap();
     }
 

@@ -1,9 +1,3 @@
-//! Every run leaves a folder `<Desktop>\CopyIndex\<date time> <what>` with:
-//! - `summary.txt`  what was copied where, the result, problems grouped by cause
-//! - `index.tsv`    every source file: size, BLAKE3 (`-` = not copied), path; `reverify` reads it back
-//! - `hashes.b3`    the same hashes in `b3sum` format: `b3sum --check hashes.b3` run in the destination
-//! - `problems.txt` every problem, one per line, then files found only in the destination
-
 use crate::{Files, Hash, Report, human, st};
 use std::fmt::Write as _;
 use std::fs;
@@ -11,13 +5,10 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-/// `<Desktop>\CopyIndex`.
 pub fn root() -> PathBuf {
     desktop().unwrap_or_else(std::env::temp_dir).join("CopyIndex")
 }
 
-/// Write the log of one run into a new folder under `root`. `what`: "copy" or "verify";
-/// `from`: the sources, or the log being checked again.
 pub fn save(root: &Path, what: &str, from: &[String], dest: &str, res: &Result<Report, String>) -> io::Result<PathBuf> {
     fs::create_dir_all(root)?;
     let when = stamp();
@@ -53,6 +44,9 @@ pub fn save(root: &Path, what: &str, from: &[String], dest: &str, res: &Result<R
             row(&mut s, "Copy failed", r.count(st::FAILED));
             row(&mut s, "Mismatch", r.count(st::MISMATCH));
             row(&mut s, "Not reached", r.count(st::WAITING));
+            if r.skipped > 0 {
+                let _ = writeln!(s, "Already there {} files (same size, not copied again; checked by hash)", r.skipped);
+            }
             let _ = writeln!(s, "Extra files   {} (in destination only, not an error)", r.extra.len());
             let _ = writeln!(s, "Time          {:.1} s", r.secs);
             let causes = r.causes();
@@ -89,7 +83,6 @@ pub fn save(root: &Path, what: &str, from: &[String], dest: &str, res: &Result<R
     Ok(dir)
 }
 
-/// Read `index.tsv` from a log folder: files, their hashes, and the destination it was copied to.
 pub fn load(dir: &Path) -> io::Result<(Files, Vec<Option<Hash>>, String)> {
     let s = fs::read_to_string(dir.join("index.tsv"))?;
     let bad = |n: usize| io::Error::new(io::ErrorKind::InvalidData, format!("index.tsv line {n} is damaged"));
@@ -109,13 +102,12 @@ pub fn load(dir: &Path) -> io::Result<(Files, Vec<Option<Hash>>, String)> {
     Ok((Arc::new(files), hashes, dest))
 }
 
-/// Local date and time, safe for a folder name: `2026-12-17 14-30-05`.
 pub fn stamp() -> String {
     #[cfg(windows)]
     {
         #[link(name = "kernel32")]
         unsafe extern "system" {
-            fn GetLocalTime(t: *mut [u16; 8]); // SYSTEMTIME
+            fn GetLocalTime(t: *mut [u16; 8]);
         }
         let mut t = [0u16; 8];
         unsafe { GetLocalTime(&mut t) };
@@ -128,7 +120,6 @@ pub fn stamp() -> String {
     }
 }
 
-/// The real desktop folder, also when OneDrive or a policy moved it.
 #[cfg(windows)]
 fn desktop() -> Option<PathBuf> {
     use std::os::windows::ffi::OsStringExt;

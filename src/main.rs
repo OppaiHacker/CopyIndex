@@ -1,12 +1,10 @@
-// CLI: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify]
-//      copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 use copyindex::{Phase, Progress, dest::Target, human, log, st};
 use std::sync::atomic::Ordering::Relaxed;
 use std::time::Duration;
 
 const USAGE: &str = "CopyIndex: indexed file copy with BLAKE3 verification
 
-Usage: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify]
+Usage: copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume]
        copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 
 DEST:
@@ -17,6 +15,7 @@ DEST:
 
 -j N         parallel transfers (default: automatic from CPU cores and RAM)
 --no-verify  skip verification after copying
+--resume     index the destination, copy only what is missing or has another size, then verify everything
 --verify     check an earlier copy again against the hashes in its log folder
 
 Every run writes a log folder (summary, index, BLAKE3 hashes, problems) to Desktop\\CopyIndex.";
@@ -24,13 +23,14 @@ Every run writes a log folder (summary, index, BLAKE3 hashes, problems) to Deskt
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let mut pos = vec![];
-    let (mut threads, mut verify, mut again) = (0usize, true, false);
+    let (mut threads, mut verify, mut again, mut resume) = (0usize, true, false, false);
     let mut it = args.iter();
     while let Some(a) = it.next() {
         match a.as_str() {
             "-j" => threads = it.next().and_then(|v| v.parse().ok()).unwrap_or_else(|| die("-j needs a number")),
             "--no-verify" => verify = false,
             "--verify" => again = true,
+            "--resume" => resume = true,
             "-h" | "--help" => die(USAGE),
             _ => pos.push(a.clone()),
         }
@@ -48,7 +48,7 @@ fn main() {
     let res = std::thread::scope(|s| {
         let job = s.spawn(|| match old {
             Some((files, hashes, _)) => copyindex::reverify(files, hashes, &target, threads, &p),
-            None => copyindex::run(&srcs, &target, threads, verify, &p),
+            None => copyindex::run(&srcs, &target, threads, verify, resume, &p),
         });
         while !job.is_finished() {
             std::thread::sleep(Duration::from_millis(250));
@@ -85,6 +85,9 @@ fn main() {
                 if n > 0 {
                     println!("  {n} {label} ({})", human(b));
                 }
+            }
+            if r.skipped > 0 {
+                println!("  {} already in destination, not copied again", r.skipped);
             }
             for (c, v) in r.causes().iter().take(10) {
                 println!("  {:>7}  {c}", v.len());

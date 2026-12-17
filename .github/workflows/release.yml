@@ -1,4 +1,3 @@
-# Push a tag vX.Y.Z (matching Cargo.toml version) -> build, test, installer, GitHub release.
 name: release
 on:
   push:

@@ -1,4 +1,3 @@
-; Inno Setup 6. Build: iscc /DMyVersion=X.Y.Z installer\copyindex.iss  (after cargo build --release)
 #ifndef MyVersion
   #define MyVersion "0.3.0"
 #endif
@@ -12,7 +11,6 @@ AppVersion={#MyVersion}
 AppVerName=CopyIndex {#MyVersion}
 AppPublisher=CopyIndex
 AppPublisherURL=https://github.com/OppaiHacker/CopyIndex
-; per-user install: no UAC prompt, so the in-app updater can run silently
 PrivilegesRequired=lowest
 DefaultDirName={localappdata}\Programs\CopyIndex
 DisableProgramGroupPage=yes
@@ -48,7 +46,6 @@ Name: "{usersendto}\CopyIndex"; Filename: "{app}\copyindex-gui.exe"
 Root: HKCU; Subkey: "Environment"; ValueType: expandsz; ValueName: "Path"; ValueData: "{olddata};{app}"; Tasks: addpath; Check: NeedsAddPath(ExpandConstant('{app}'))
 
 [Run]
-; also runs in /SILENT mode, so an in-app update relaunches the app
 Filename: "{app}\copyindex-gui.exe"; Description: "{cm:LaunchProgram,CopyIndex}"; Flags: postinstall nowait
 
 [Code]
@@ -66,7 +63,6 @@ begin
     Result := Pos(';' + Uppercase(Dir) + ';', ';' + Uppercase(P) + ';') = 0;
 end;
 
-// Already installed: offer update / repair / uninstall (maintenance mode).
 procedure InitializeWizard;
 begin
   if RegQueryStringValue(HKCU, '{#UninstKey}', 'DisplayVersion', Prev) then

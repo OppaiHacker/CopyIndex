@@ -1,5 +1,3 @@
-//! CopyIndex core: index -> space check -> copy (hash on the fly) -> re-index + hash dest -> compare.
-
 pub mod dest;
 pub mod log;
 
@@ -14,14 +12,9 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Instant, SystemTime};
 
 pub type Hash = [u8; 32];
-/// Indexed files: (path relative to the destination root, '/'-separated; size).
 pub type Files = Arc<Vec<(String, u64)>>;
-/// Smallest read/write buffer; `tune` picks a bigger one on machines with more RAM.
 const BUF: usize = 1 << 20;
 
-/// Workers and buffer size for this machine. `threads` 0 = automatic.
-/// Buffer grows with RAM (1 MiB at < 8 GB up to 8 MiB at 32 GB+), workers follow CPU cores (2..8,
-/// more mostly adds seeking on hard disks), and all buffers together stay under 1/64 of RAM.
 pub fn tune(threads: usize) -> (usize, usize) {
     let ram = total_ram().unwrap_or(4 << 30);
     let buf = match ram >> 30 {
@@ -35,7 +28,6 @@ pub fn tune(threads: usize) -> (usize, usize) {
     (if threads == 0 { auto } else { threads }, buf)
 }
 
-/// Installed RAM in bytes.
 pub fn total_ram() -> Option<u64> {
     #[cfg(windows)]
     {
@@ -61,15 +53,12 @@ pub fn total_ram() -> Option<u64> {
     }
 }
 
-/// Per-file state, kept live in `Progress::state` so a UI can draw every file.
 pub mod st {
     pub const WAITING: u8 = 0;
     pub const BUSY: u8 = 1;
     pub const COPIED: u8 = 2;
     pub const VERIFIED: u8 = 3;
-    /// Could not be copied: source unreadable or destination write failed.
     pub const FAILED: u8 = 4;
-    /// Copied, but the destination file is missing or differs from the source.
     pub const MISMATCH: u8 = 5;
 }
 
@@ -83,7 +72,6 @@ pub enum Phase {
     Done,
 }
 
-/// Shared state polled by GUI/CLI while `run` works in another thread.
 #[derive(Default)]
 pub struct Progress {
     pub phase: Mutex<Phase>,
@@ -93,9 +81,7 @@ pub struct Progress {
     pub files: AtomicUsize,
     pub file_total: AtomicUsize,
     pub cancel: AtomicBool,
-    /// Files of this job, set once indexing is done.
     pub list: OnceLock<Files>,
-    /// One `st::*` per file of `list`.
     pub state: OnceLock<Vec<AtomicU8>>,
 }
 
@@ -129,12 +115,10 @@ impl Progress {
 }
 
 pub struct Problem {
-    /// Index into `Report::files`; None for folders.
     pub file: Option<usize>,
     pub stage: &'static str,
     pub path: String,
     pub err: String,
-    /// Per-file detail kept out of `err`, so problems with the same cause group together.
     pub detail: String,
 }
 
@@ -155,14 +139,11 @@ impl fmt::Display for Problem {
 
 pub struct Report {
     pub files: Files,
-    /// Source hash per file; None = not copied.
     pub hashes: Vec<Option<Hash>>,
-    /// Final `st::*` per file.
     pub state: Vec<u8>,
     pub problems: Vec<Problem>,
-    /// Files present in destination but not in source (not an error).
     pub extra: Vec<String>,
-    /// The verification pass ran to the end.
+    pub skipped: usize,
     pub verified: bool,
     pub cancelled: bool,
     pub secs: f64,
@@ -175,11 +156,9 @@ impl Report {
     pub fn bytes(&self) -> u64 {
         self.files.iter().map(|f| f.1).sum()
     }
-    /// Files in state `s` and their total size.
     pub fn count(&self, s: u8) -> (usize, u64) {
         self.state.iter().zip(self.files.iter()).filter(|(x, _)| **x == s).fold((0, 0), |(n, b), (_, f)| (n + 1, b + f.1))
     }
-    /// Problems grouped by cause, biggest group first: (cause, indexes into `problems`).
     pub fn causes(&self) -> Vec<(String, Vec<usize>)> {
         let mut m: HashMap<String, Vec<usize>> = HashMap::new();
         for (i, p) in self.problems.iter().enumerate() {
@@ -203,7 +182,6 @@ impl Report {
     }
 }
 
-/// Relative paths always use '/', joined component-wise so long (\\?\) paths keep working.
 pub fn join(root: &Path, rel: &str) -> PathBuf {
     rel.split('/').filter(|c| !c.is_empty()).fold(root.to_path_buf(), |p, c| p.join(c))
 }
@@ -211,12 +189,9 @@ pub fn join(root: &Path, rel: &str) -> PathBuf {
 pub struct Walk {
     pub dirs: Vec<String>,
     pub files: Vec<(String, u64)>,
-    /// Folders or entries that could not be read: (rel, error). The walk goes on without them.
     pub errs: Vec<(String, String)>,
 }
 
-/// Recursive listing of `base/prefix`. Dirs come parent-first. Symlinks/junctions skipped.
-/// Only a missing `prefix` is an error; unreadable subfolders land in `errs`.
 pub fn walk(base: &Path, prefix: &str, p: Option<&Progress>) -> io::Result<Walk> {
     let mut w = Walk { dirs: vec![], files: vec![], errs: vec![] };
     let meta = fs::metadata(join(base, prefix))?;
@@ -268,8 +243,6 @@ pub fn walk(base: &Path, prefix: &str, p: Option<&Progress>) -> io::Result<Walk>
     Ok(w)
 }
 
-/// Read everything from `r` in big chunks, hashing; `sink` gets each chunk (copy) or nothing (verify).
-/// Returns the hash and the number of bytes read.
 fn pump(r: &mut dyn Read, buf: &mut [u8], p: &Progress, mut sink: impl FnMut(&[u8]) -> io::Result<()>) -> io::Result<(Hash, u64)> {
     let mut h = blake3::Hasher::new();
     let mut len = 0;
@@ -289,9 +262,6 @@ fn pump(r: &mut dyn Read, buf: &mut [u8], p: &Progress, mut sink: impl FnMut(&[u
     Ok((*h.finalize().as_bytes(), len))
 }
 
-/// Run `job(dest, buf, file)` for every file in `items` on workers (`tune(threads)`), each with its own connection.
-/// File state goes BUSY, then `ok` or `fail`; back to `from` when cancelled mid-file.
-/// Returns per-file errors and, if a worker could not connect, that error.
 fn parallel(
     target: &Target,
     threads: usize,
@@ -311,7 +281,6 @@ fn parallel(
                     Ok(d) => d,
                     Err(e) => return *conn.lock().unwrap() = Some(format!("cannot connect: {e}")),
                 };
-                // unbuffered reads (local verify) need a sector-aligned buffer
                 let mut raw = vec![0u8; size + 4096];
                 let off = raw.as_ptr().align_offset(4096);
                 let buf = &mut raw[off..off + size];
@@ -338,11 +307,10 @@ fn parallel(
     (errs.into_inner().unwrap(), conn.into_inner().unwrap())
 }
 
-/// Copy each source (file or folder) into `target`. Folder `C:\a\data` lands as `<target>/data`. `threads` 0 = automatic.
-pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &Progress) -> io::Result<Report> {
+pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, resume: bool, p: &Progress) -> io::Result<Report> {
     let t0 = Instant::now();
+    let verify = verify || resume;
 
-    // 1. index sources + count
     p.start(Phase::Index);
     let (mut files, mut dirs, mut owner, mut problems) = (vec![], vec![], vec![], vec![]);
     let (mut bases, mut prefixes) = (vec![], vec![]);
@@ -350,13 +318,13 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &
         let src = std::path::absolute(src)?;
         let (base, prefix) = match (src.parent(), src.file_name()) {
             (Some(par), Some(name)) => (par.to_path_buf(), name.to_string_lossy().into_owned()),
-            _ => (src.clone(), String::new()), // drive root: copy its contents
+            _ => (src.clone(), String::new()),
         };
         if prefixes.contains(&prefix) {
             return Err(io::Error::other(format!("two sources with the same name: {prefix}")));
         }
         let mut w = walk(&base, &prefix, Some(p))?;
-        w.files.sort_unstable(); // folder by folder, so the file map groups related files
+        w.files.sort_unstable();
         problems.extend(w.errs.iter().map(|(rel, e)| Problem::new(None, "index", rel, e.as_str())));
         owner.extend(std::iter::repeat_n(k, w.files.len()));
         dirs.extend(w.dirs);
@@ -370,11 +338,18 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &
     p.file_total.store(files.len(), Relaxed);
     p.begin(&files, files.iter().map(|_| st::WAITING));
 
-    // 2. does it fit?
     let mut d0 = target.connect()?;
+    let have: Vec<bool> = match resume {
+        true => {
+            let listed = list_dest(&mut *d0, &files, p);
+            files.iter().map(|(rel, size)| listed.get(rel) == Some(size)).collect()
+        }
+        false => vec![false; files.len()],
+    };
+    let need: u64 = files.iter().zip(&have).filter(|(_, h)| !**h).map(|(f, _)| f.1).sum();
     if let Some(free) = d0.free_space() {
-        if free < total {
-            return Err(io::Error::other(format!("not enough space: need {}, free {}", human(total), human(free))));
+        if free < need {
+            return Err(io::Error::other(format!("not enough space: need {}, free {}", human(need), human(free))));
         }
     }
     d0.mkdir("")?;
@@ -387,15 +362,17 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &
         }
     }
 
-    // 3. copy, hashing source on the same read (one pass over source)
     p.start(Phase::Copy);
-    // (hash, bytes) of what was actually read: a file in use can change size between index and copy
     let copied: Vec<OnceLock<(Hash, u64)>> = files.iter().map(|_| OnceLock::new()).collect();
     let all: Vec<usize> = (0..files.len()).collect();
     let (errs, conn) = parallel(target, threads, &all, p, (st::WAITING, st::COPIED, st::FAILED), |d, buf, i| {
         let rel = &files[i].0;
         *p.current.lock().unwrap() = rel.clone();
         let mut f = File::open(join(&bases[owner[i]], rel))?;
+        if have[i] {
+            copied[i].set(pump(&mut f, buf, p, |_| Ok(()))?).ok();
+            return Ok(());
+        }
         let meta = f.metadata()?;
         let mtime = meta.modified().unwrap_or(SystemTime::now());
         let mut got = None;
@@ -408,7 +385,6 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &
     });
     problems.extend(errs.into_iter().map(|(i, e)| Problem::new(Some(i), "copy", &files[i].0, e)));
     if !p.cancelled() {
-        // never attempted: every worker failed to connect
         for i in (0..files.len()).filter(|&i| p.get(i) == st::WAITING) {
             p.set(i, st::FAILED);
             problems.push(Problem::new(Some(i), "copy", &files[i].0, conn.clone().unwrap_or_else(|| "not copied".into())));
@@ -422,11 +398,11 @@ pub fn run(srcs: &[PathBuf], target: &Target, threads: usize, verify: bool, p: &
     if verify && !p.cancelled() {
         extra = verify_stage(target, &mut *d0, &files, &hashes, threads, p, &mut problems);
     }
-    Ok(finish(files, hashes, problems, extra, verify, p, t0))
+    let mut r = finish(files, hashes, problems, extra, verify, p, t0);
+    r.skipped = have.iter().filter(|h| **h).count();
+    Ok(r)
 }
 
-/// Check an earlier copy again: read every file back from `target` and compare with the hashes from that run.
-/// Files that were not copied then are reported, so a clean result means the whole source is there.
 pub fn reverify(files: Files, hashes: Vec<Option<Hash>>, target: &Target, threads: usize, p: &Progress) -> io::Result<Report> {
     let t0 = Instant::now();
     p.start(Phase::Index);
@@ -440,25 +416,16 @@ pub fn reverify(files: Files, hashes: Vec<Option<Hash>>, target: &Target, thread
     Ok(finish(files, hashes, problems, extra, true, p, t0))
 }
 
-/// List the destination, compare sizes, then read back and hash every copied file. Returns extra files.
 fn verify_stage(target: &Target, d0: &mut dyn Dest, files: &[(String, u64)], hashes: &[Option<Hash>], threads: usize, p: &Progress, problems: &mut Vec<Problem>) -> Vec<String> {
     p.start(Phase::Verify);
-    // list only what this job wrote: the top-level entries of the copied paths
-    let mut tops: Vec<&str> = files.iter().map(|f| f.0.split('/').next().unwrap_or_default()).collect();
-    tops.sort_unstable();
-    tops.dedup();
-    let mut listed: HashMap<String, u64> = HashMap::new();
-    for t in tops {
-        if p.cancelled() {
-            return vec![];
-        }
-        *p.current.lock().unwrap() = format!("listing destination: {t}");
-        listed.extend(d0.list(t).unwrap_or_default()); // missing -> every file in it is reported below
+    let listed = list_dest(d0, files, p);
+    if p.cancelled() {
+        return vec![];
     }
     let mut todo = vec![];
     for (i, (rel, size)) in files.iter().enumerate() {
         if hashes[i].is_none() {
-            continue; // not copied: already reported
+            continue;
         }
         match listed.get(rel) {
             None => {
@@ -502,12 +469,27 @@ fn verify_stage(target: &Target, d0: &mut dyn Dest, files: &[(String, u64)], has
     extra
 }
 
+fn list_dest(d0: &mut dyn Dest, files: &[(String, u64)], p: &Progress) -> HashMap<String, u64> {
+    let mut tops: Vec<&str> = files.iter().map(|f| f.0.split('/').next().unwrap_or_default()).collect();
+    tops.sort_unstable();
+    tops.dedup();
+    let mut listed = HashMap::new();
+    for t in tops {
+        if p.cancelled() {
+            break;
+        }
+        *p.current.lock().unwrap() = format!("listing destination: {t}");
+        listed.extend(d0.list(t).unwrap_or_default());
+    }
+    listed
+}
+
 fn finish(files: Files, hashes: Vec<Option<Hash>>, mut problems: Vec<Problem>, extra: Vec<String>, verify: bool, p: &Progress, t0: Instant) -> Report {
     problems.sort_by(|a, b| a.path.cmp(&b.path));
     let state = p.state.get().map_or(vec![], |v| v.iter().map(|s| s.load(Relaxed)).collect());
     let cancelled = p.cancelled();
     *p.phase.lock().unwrap() = Phase::Done;
-    Report { files, hashes, state, problems, extra, verified: verify && !cancelled, cancelled, secs: t0.elapsed().as_secs_f64() }
+    Report { files, hashes, state, problems, extra, skipped: 0, verified: verify && !cancelled, cancelled, secs: t0.elapsed().as_secs_f64() }
 }
 
 pub fn human(b: u64) -> String {
@@ -549,7 +531,7 @@ mod tests {
         fs::write(src.join("a/b/big.bin"), vec![7u8; 3 * BUF + 123]).unwrap();
         let dst = tmp.join("dst");
         let t = Target::Local(dst.clone());
-        let r = run(&[src.clone()], &t, 4, true, &Progress::default()).unwrap();
+        let r = run(&[src.clone()], &t, 4, true, false, &Progress::default()).unwrap();
         assert!(r.ok(), "{:?}", r.problems.iter().map(|p| p.to_string()).collect::<Vec<_>>());
         assert_eq!(r.files.len(), 2);
         assert_eq!(r.count(st::VERIFIED), (2, 3 * BUF as u64 + 128));
@@ -557,7 +539,6 @@ mod tests {
         assert_eq!(fs::read(dst.join("src/x.txt")).unwrap(), b"hello");
         assert_eq!(fs::metadata(dst.join("src/a/b/big.bin")).unwrap().len(), 3 * BUF as u64 + 123);
 
-        // log round trip, then corrupt one file and one size: re-verify must catch both
         let dir = log::save(&tmp.join("logs"), "copy", &[src.display().to_string()], &t.label(), &Ok(r)).unwrap();
         let (files, hashes, dest) = log::load(&dir).unwrap();
         assert_eq!(dest, t.label());
@@ -571,7 +552,29 @@ mod tests {
         fs::remove_dir_all(&tmp).unwrap();
     }
 
-    /// Unreadable files and folders are reported, the rest is still copied and verified.
+    #[test]
+    fn resume_copies_only_missing() {
+        let tmp = tmp("resume");
+        let src = tmp.join("src");
+        fs::create_dir_all(&src).unwrap();
+        for (n, c) in [("same.txt", "aaaa"), ("missing.txt", "bbbb"), ("short.txt", "cccc"), ("bad.txt", "dddd")] {
+            fs::write(src.join(n), c).unwrap();
+        }
+        let dst = tmp.join("dst");
+        fs::create_dir_all(dst.join("src")).unwrap();
+        fs::write(dst.join("src/same.txt"), "aaaa").unwrap();
+        fs::write(dst.join("src/short.txt"), "cc").unwrap();
+        fs::write(dst.join("src/bad.txt"), "dddX").unwrap();
+        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, false, true, &Progress::default()).unwrap();
+        assert_eq!(r.skipped, 2);
+        assert_eq!(fs::read(dst.join("src/missing.txt")).unwrap(), b"bbbb");
+        assert_eq!(fs::read(dst.join("src/short.txt")).unwrap(), b"cccc");
+        assert_eq!(r.count(st::VERIFIED).0, 3);
+        assert_eq!(r.count(st::MISMATCH).0, 1);
+        assert!(r.problems.iter().any(|p| p.path == "src/bad.txt" && p.err.contains("hash mismatch")));
+        fs::remove_dir_all(&tmp).unwrap();
+    }
+
     #[cfg(unix)]
     #[test]
     fn unreadable_is_reported_not_fatal() {
@@ -584,17 +587,16 @@ mod tests {
         fs::set_permissions(src.join("secret.txt"), fs::Permissions::from_mode(0o000)).unwrap();
         fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o000)).unwrap();
         if File::open(src.join("secret.txt")).is_ok() {
-            return; // running as root: permissions are not enforced
+            return;
         }
         let dst = tmp.join("dst");
-        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, true, &Progress::default()).unwrap();
+        let r = run(&[src.clone()], &Target::Local(dst.clone()), 2, true, false, &Progress::default()).unwrap();
         fs::set_permissions(src.join("locked"), fs::Permissions::from_mode(0o755)).unwrap();
         assert_eq!(r.count(st::VERIFIED).0, 1);
         assert_eq!(r.count(st::FAILED).0, 1);
         assert!(r.problems.iter().any(|p| p.stage == "index" && p.path == "src/locked"));
-        // no half-written file left behind
         assert!(!dst.join("src/secret.txt").exists());
-        assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 2); // ok.txt + locked/
+        assert_eq!(fs::read_dir(dst.join("src")).unwrap().count(), 2);
         fs::remove_dir_all(&tmp).unwrap();
     }
 }

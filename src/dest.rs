@@ -1,6 +1,3 @@
-//! Destinations. Local covers disks, partitions, USB drives and SMB shares (UNC paths: \\server\share).
-//! Remote: SFTP (ssh2) and FTP (suppaftp). Each worker thread opens its own connection.
-
 use crate::join;
 use std::fs::{self, File};
 use std::io::{self, Read, Seek, Write};
@@ -9,13 +6,10 @@ use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub trait Dest: Send {
-    /// rel == "" means create the destination root (with parents).
     fn mkdir(&mut self, rel: &str) -> io::Result<()>;
     fn put(&mut self, rel: &str, size: u64, mtime: SystemTime, f: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()>;
     fn get(&mut self, rel: &str, f: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>) -> io::Result<()>;
-    /// All files under `prefix`, recursive: (rel, size).
     fn list(&mut self, prefix: &str) -> io::Result<Vec<(String, u64)>>;
-    /// None = protocol cannot tell.
     fn free_space(&mut self) -> Option<u64>;
 }
 
@@ -27,7 +21,6 @@ pub enum Target {
 }
 
 impl Target {
-    /// `D:\backup`, `\\nas\share\x`, `sftp://user:pass@host:22/path?key=C:\id_ed25519`, `ftp://user:pass@host/path`
     pub fn parse(s: &str) -> io::Result<Self> {
         let lower = s.to_ascii_lowercase();
         if !lower.starts_with("sftp://") && !lower.starts_with("ftp://") {
@@ -48,7 +41,6 @@ impl Target {
         }
     }
 
-    /// For logs and the UI: never contains the password.
     pub fn label(&self) -> String {
         match self {
             Target::Local(p) => p.display().to_string(),
@@ -83,8 +75,6 @@ impl Target {
     }
 }
 
-// ---------- local / SMB ----------
-
 struct Local(PathBuf);
 
 impl Dest for Local {
@@ -93,20 +83,18 @@ impl Dest for Local {
     }
     fn put(&mut self, rel: &str, size: u64, mtime: SystemTime, f: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
         let path = join(&self.0, rel);
-        // replacing an existing file: delete + create is ~1/3 faster on NTFS than truncating it in place
         let _ = fs::remove_file(&path);
         let mut file = File::create(&path)?;
         let r = (|| {
-            file.set_len(size)?; // preallocate: less fragmentation, fail early on full disk
+            file.set_len(size)?;
             f(&mut file)?;
             let end = file.stream_position()?;
             if end != size {
-                file.set_len(end)?; // source changed size while copying
+                file.set_len(end)?;
             }
             file.set_modified(mtime)
         })();
         if r.is_err() {
-            // a preallocated, half-written file has the right size and looks complete: never leave one
             drop(file);
             let _ = fs::remove_file(&path);
         }
@@ -116,8 +104,6 @@ impl Dest for Local {
         let path = join(&self.0, rel);
         #[cfg(windows)]
         {
-            // FILE_FLAG_NO_BUFFERING: read what is on the disk, not the cache the copy just filled.
-            // Needs sector-aligned reads: `parallel` hands out an aligned 1 MiB buffer.
             use std::os::windows::fs::OpenOptionsExt;
             if let Ok(mut file) = fs::OpenOptions::new().read(true).custom_flags(0x2000_0000).open(&path) {
                 return f(&mut file);
@@ -129,12 +115,9 @@ impl Dest for Local {
         Ok(crate::walk(&self.0, prefix, None)?.files)
     }
     fn free_space(&mut self) -> Option<u64> {
-        // destination may not exist yet: ask the nearest existing ancestor
         self.0.ancestors().find(|p| p.exists()).and_then(|p| fs4::available_space(p).ok())
     }
 }
-
-// ---------- SFTP ----------
 
 struct Sftp {
     sftp: ssh2::Sftp,
@@ -155,7 +138,6 @@ impl Dest for Sftp {
             return Ok(());
         }
         if rel.is_empty() {
-            // mkdir -p for the root
             let mut cur = String::new();
             for c in self.root.split('/').filter(|c| !c.is_empty()) {
                 cur = format!("{cur}/{c}");
@@ -170,12 +152,12 @@ impl Dest for Sftp {
         let p = self.path(rel);
         let r = self.sftp.create(&p).map_err(io::Error::from).and_then(|mut w| f(&mut w));
         if r.is_err() {
-            let _ = self.sftp.unlink(&p); // no half-written file under the real name
+            let _ = self.sftp.unlink(&p);
         }
         r?;
         let t = mtime.duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let st = ssh2::FileStat { size: None, uid: None, gid: None, perm: None, atime: Some(t), mtime: Some(t) };
-        let _ = self.sftp.setstat(&p, st); // best effort, some servers refuse
+        let _ = self.sftp.setstat(&p, st);
         Ok(())
     }
     fn get(&mut self, rel: &str, f: &mut dyn FnMut(&mut dyn Read) -> io::Result<()>) -> io::Result<()> {
@@ -202,11 +184,9 @@ impl Dest for Sftp {
         Ok(out)
     }
     fn free_space(&mut self) -> Option<u64> {
-        None // ssh2 has no statvfs
+        None
     }
 }
-
-// ---------- FTP ----------
 
 struct Ftp {
     s: suppaftp::FtpStream,
@@ -225,11 +205,11 @@ impl Dest for Ftp {
             let mut cur = String::new();
             for c in self.root.split('/').filter(|c| !c.is_empty()) {
                 cur = format!("{cur}/{c}");
-                let _ = self.s.mkdir(&cur); // exists -> error, fine
+                let _ = self.s.mkdir(&cur);
             }
             return Ok(());
         }
-        let _ = self.s.mkdir(self.path(rel)); // may already exist; real errors show up on put
+        let _ = self.s.mkdir(self.path(rel));
         Ok(())
     }
     fn put(&mut self, rel: &str, _size: u64, _mtime: SystemTime, f: &mut dyn FnMut(&mut dyn Write) -> io::Result<()>) -> io::Result<()> {
@@ -248,7 +228,6 @@ impl Dest for Ftp {
         while let Some(rel) = stack.pop() {
             let lines = match self.s.mlsd(Some(&self.path(&rel))) {
                 Ok(l) => l,
-                // single-file copy: prefix is a file, not a dir
                 Err(_) if rel == prefix => {
                     let size = self.s.size(self.path(&rel)).map_err(io::Error::other)?;
                     return Ok(vec![(rel, size as u64)]);

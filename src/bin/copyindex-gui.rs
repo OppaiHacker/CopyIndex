@@ -28,21 +28,19 @@ const EDGE: Color32 = Color32::from_rgb(0x4a, 0x4c, 0x52);
 const TEXT: Color32 = Color32::from_rgb(0xe8, 0xe8, 0xea);
 const TEXT2: Color32 = Color32::from_rgb(0xa4, 0xa6, 0xab);
 const MUTED: Color32 = Color32::from_rgb(0x6e, 0x71, 0x77);
-const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0x96); // "verified" green
+const ACCENT: Color32 = Color32::from_rgb(0x5f, 0xb8, 0x96);
 const ON_ACCENT: Color32 = Color32::from_rgb(0x0d, 0x14, 0x11);
-const COPIED: Color32 = Color32::from_rgb(0x5a, 0x5d, 0x63); // copied, not yet verified
-const BAD: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x5c); // destination differs from source
-const WARN: Color32 = Color32::from_rgb(0xd4, 0xa2, 0x4c); // could not be copied
-const WAIT: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x32); // file not reached yet
+const COPIED: Color32 = Color32::from_rgb(0x5a, 0x5d, 0x63);
+const BAD: Color32 = Color32::from_rgb(0xe0, 0x6c, 0x5c);
+const WARN: Color32 = Color32::from_rgb(0xd4, 0xa2, 0x4c);
+const WAIT: Color32 = Color32::from_rgb(0x2b, 0x2d, 0x32);
 
-/// Windows "Animation effects" is off: no motion, state changes are instant.
 static CALM: AtomicBool = AtomicBool::new(false);
 
 fn calm() -> bool {
     CALM.load(Relaxed)
 }
 
-/// Animation length, zero when animations are off.
 fn dt(s: f32) -> f32 {
     if calm() { 0.0 } else { s }
 }
@@ -53,7 +51,7 @@ fn animations_off() -> bool {
         fn SystemParametersInfoW(action: u32, param: u32, out: *mut i32, ini: u32) -> i32;
     }
     let mut on = 1;
-    unsafe { SystemParametersInfoW(0x1042, 0, &mut on, 0) != 0 && on == 0 } // SPI_GETCLIENTAREAANIMATION
+    unsafe { SystemParametersInfoW(0x1042, 0, &mut on, 0) != 0 && on == 0 }
 }
 
 fn state_look(s: u8) -> (Color32, &'static str) {
@@ -80,10 +78,9 @@ struct Entry {
     path: PathBuf,
     dir: bool,
     size: u64,
-    space: Option<(u64, u64)>, // drives: (free, total)
+    space: Option<(u64, u64)>,
 }
 
-/// Explorer-like folder view. `cwd == None` is "This PC" (drive list).
 struct Browser {
     cwd: Option<PathBuf>,
     items: Vec<Entry>,
@@ -91,10 +88,10 @@ struct Browser {
     at: Instant,
     edit: Option<String>,
     focus: bool,
-    dir: f32, // +1 went deeper, -1 went up: listing slides in from that side
+    dir: f32,
     drives: Vec<Entry>,
     places: Vec<(&'static str, PathBuf)>,
-    live: Arc<Mutex<(u64, Vec<Entry>)>>, // drive list from the poller, bumped on change
+    live: Arc<Mutex<(u64, Vec<Entry>)>>,
     seen: u64,
 }
 
@@ -107,7 +104,6 @@ impl Browser {
             .filter(|p| p.1.is_dir())
             .collect();
         let mut b = Browser { cwd: None, items: vec![], err: None, at: Instant::now(), edit: None, focus: false, dir: 0.0, drives: vec![], places, live: Default::default(), seen: 0 };
-        // Poll drive letters so USB plug-in and BitLocker unlock show up without a restart.
         let live = b.live.clone();
         std::thread::spawn(move || loop {
             let d = drives();
@@ -188,7 +184,6 @@ fn entry(p: PathBuf) -> Option<Entry> {
     Some(Entry { name: p.file_name()?.to_string_lossy().into_owned(), dir: m.is_dir(), size: m.len(), space: None, path: p })
 }
 
-/// Free/total of the volume that holds `s` (nearest existing ancestor).
 fn space_of(s: &str) -> Option<(u64, u64)> {
     let a = Path::new(s.trim()).ancestors().find(|a| !a.as_os_str().is_empty() && a.exists())?;
     Some((fs4::available_space(a).ok()?, fs4::total_space(a).ok()?))
@@ -207,7 +202,6 @@ enum Upd {
     Err(String),
 }
 
-/// What the worker thread hands back: the report (or error) and where its log went.
 type Outcome = (Result<Report, String>, Result<PathBuf, String>);
 
 struct App {
@@ -223,19 +217,20 @@ struct App {
     rpath: String,
     threads: usize,
     verify: bool,
+    resume: bool,
     progress: Arc<Progress>,
     job: Option<(JoinHandle<Outcome>, Instant)>,
-    what: &'static str, // "copy" or "verify"
+    what: &'static str,
     phase_start: (Phase, Instant),
     result: Option<Result<Report, String>>,
     log: Option<Result<PathBuf, String>>,
     view: Option<View>,
-    popup: bool,   // file map window open (vs. minimized into the side card)
-    mini: Rect,    // where the side card is: the window shrinks into it
-    reveal: bool,  // scroll the side panel to that card once
+    popup: bool,
+    mini: Rect,
+    reveal: bool,
     flash: Flash,
     upd: Arc<Mutex<Upd>>,
-    dspace: (String, Option<(u64, u64)>), // cached free space of the local target
+    dspace: (String, Option<(u64, u64)>),
     born: Instant,
 }
 
@@ -263,7 +258,6 @@ impl App {
         })
     }
 
-    /// Run `work` in a thread, then always write the log folder.
     fn launch(&mut self, what: &'static str, from: Vec<String>, work: impl FnOnce(&Target, &Progress) -> io::Result<Report> + Send + 'static) {
         let target = match self.target() {
             Err(e) => return self.result = Some(Err(e)),
@@ -283,14 +277,12 @@ impl App {
     }
 
     fn start(&mut self) {
-        // a selected folder already covers everything under it
         let srcs: Vec<PathBuf> = self.sel.iter().filter(|e| !e.path.ancestors().skip(1).any(|a| has(&self.sel, a))).map(|e| e.path.clone()).collect();
         let from = srcs.iter().map(|s| s.display().to_string()).collect();
-        let (threads, verify) = (self.threads, self.verify);
-        self.launch("copy", from, move |t, p| copyindex::run(&srcs, t, threads, verify, p));
+        let (threads, verify, resume) = (self.threads, self.verify, self.resume);
+        self.launch("copy", from, move |t, p| copyindex::run(&srcs, t, threads, verify, resume, p));
     }
 
-    /// Read the destination again and compare it with the hashes of an earlier run.
     fn verify_again(&mut self, files: Files, hashes: Vec<Option<Hash>>, from: String) {
         let threads = self.threads;
         self.launch("verify", vec![from], move |t, p| copyindex::reverify(files, hashes, t, threads, p));
@@ -327,7 +319,7 @@ impl App {
             self.view = res.as_ref().ok().map(View::new);
             self.result = Some(res);
             self.log = Some(log);
-            self.dspace.0 = "\0".into(); // free space changed
+            self.dspace.0 = "\0".into();
         }
         let ph = *self.progress.phase.lock().unwrap();
         if ph != self.phase_start.0 {
@@ -488,6 +480,7 @@ impl App {
                     });
                 });
                 toggle(ui, &mut self.verify, "Verify hashes after copying");
+                toggle(ui, &mut self.resume, "Copy only what is missing in the destination");
             });
         });
 
@@ -515,7 +508,7 @@ impl App {
                 ui.multiply_opacity(fade_p);
                 ui.add_space((1.0 - fade_p) * 8.0);
                 let seal = matches!(&self.result, Some(Ok(r)) if r.verified && r.ok());
-                let steps = steps_of(self.what, self.verify);
+                let steps = steps_of(self.what, self.verify || self.resume);
                 let (rect, open) = progress_card(ui, &self.progress, self.phase_start.1, running, steps, seal);
                 self.mini = rect;
                 if std::mem::take(&mut self.reveal) {
@@ -543,13 +536,11 @@ impl App {
         }
     }
 
-    /// Close the file map; the side card it shrinks into scrolls into view.
     fn minimize(&mut self) {
         self.popup = false;
         self.reveal = true;
     }
 
-    /// The file map window: one square per file, live, then the result and its problems.
     fn overlay(&mut self, ctx: &egui::Context, running: bool) {
         let show = self.popup && (running || self.log.is_some());
         let k = ctx.animate_bool_with_time_and_easing(id("popup"), show, dt(0.32), cubic_out);
@@ -572,9 +563,9 @@ impl App {
             }
         });
         egui::Area::new(id("popup")).order(egui::Order::Foreground).fixed_pos(rect.min).constrain(false).show(ctx, |ui| {
-            ui.allocate_rect(rect, Sense::click()); // clicks inside must not reach the backdrop
+            ui.allocate_rect(rect, Sense::click());
             ui.painter().rect(rect, 10.0, SURFACE, Stroke::new(1.0, EDGE.gamma_multiply(0.6)), StrokeKind::Inside);
-            let c = ((k - 0.4) / 0.6).clamp(0.0, 1.0); // content fades in once the window has room
+            let c = ((k - 0.4) / 0.6).clamp(0.0, 1.0);
             if c <= 0.0 {
                 return;
             }
@@ -605,7 +596,7 @@ impl App {
             };
             ui.label(RichText::new(title).family(semi()).size(20.0).color(TEXT));
             ui.add_space(12.0);
-            steps(ui, &p, ph, running, steps_of(self.what, self.verify));
+            steps(ui, &p, ph, running, steps_of(self.what, self.verify || self.resume));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui.button(if running { "Minimize" } else { "Close" }).on_hover_text("Esc").clicked() {
                     self.minimize();
@@ -626,7 +617,6 @@ impl App {
         let done_h = match &self.result {
             None => 0.0,
             Some(Ok(r)) if !r.problems.is_empty() => {
-                // room for every cause (up to 6) and a few files; the map gives way, it scrolls anyway
                 let causes = (self.view.as_ref().map_or(1, |v| v.causes.len()) + 1).min(6) as f32;
                 let files = r.problems.len().min(8) as f32;
                 (150.0 + (causes * 30.0).max(files * 22.0)).min(ui.available_height() - 100.0)
@@ -706,7 +696,6 @@ enum Act {
     Log,
 }
 
-/// Derived once per report: problems grouped by cause, and which problem belongs to which file.
 struct View {
     causes: Vec<(String, Vec<usize>)>,
     sel: Option<usize>,
@@ -720,7 +709,6 @@ impl View {
     }
 }
 
-/// When each file last changed state, so the map can flash it.
 #[derive(Default)]
 struct Flash {
     seen: Vec<u8>,
@@ -768,7 +756,6 @@ impl eframe::App for App {
     }
 }
 
-
 fn browser(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
     let fresh = { let l = b.live.lock().unwrap(); (l.0 != b.seen).then(|| (l.0, l.1.clone())) };
     if let Some((v, d)) = fresh {
@@ -812,7 +799,7 @@ fn browser(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
         hline(ui);
 
         let h = ui.available_height();
-        let wide = ui.available_width() > 560.0; // narrow window: breadcrumb + "This PC" is enough
+        let wide = ui.available_width() > 560.0;
         ui.horizontal_top(|ui| {
             if wide {
                 ui.allocate_ui_with_layout(vec2(184.0, h), Layout::top_down(Align::Min), |ui| {
@@ -891,8 +878,7 @@ fn crumbs(ui: &mut Ui, b: &mut Browser, w: f32) {
     if let Some(g) = go {
         b.go(g);
     } else if resp.clicked() {
-        // click on empty space: type a path, like Explorer
-        b.edit = Some(b.cwd.as_ref().map_or(String::new(), |c| c.display().to_string()));
+        b.edit =Some(b.cwd.as_ref().map_or(String::new(), |c| c.display().to_string()));
         b.focus = true;
     }
 }
@@ -948,7 +934,7 @@ fn side_row(ui: &mut Ui, e: &Entry, label: &str, active: bool) -> bool {
 
 fn list(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
     ui.set_min_size(ui.available_size());
-    let room = ui.available_width() > 360.0; // meta column only when the name still has space
+    let room = ui.available_width() > 360.0;
 
     let (hr, _) = ui.allocate_exact_size(vec2(ui.available_width(), 28.0), Sense::hover());
     let small = FontId::proportional(12.0);
@@ -1010,7 +996,6 @@ fn list(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
                         None => sel.push(e.clone()),
                     }
                 }
-                // double click = two clicks (selection unchanged) + open
                 if resp.double_clicked() && e.dir {
                     nav = Some(e.path.clone());
                 }
@@ -1035,8 +1020,6 @@ fn list(ui: &mut Ui, b: &mut Browser, sel: &mut Vec<Entry>) {
     }
 }
 
-
-/// Single-line text, truncated with … to `max_w`. Returns drawn width.
 fn text(p: &Painter, pos: Pos2, s: &str, font: FontId, col: Color32, max_w: f32, right: bool) -> f32 {
     let mut job = LayoutJob::simple_singleline(s.to_owned(), font, col);
     job.wrap = TextWrapping::truncate_at_width(max_w.max(8.0));
@@ -1117,7 +1100,7 @@ fn keycap_at(p: &Painter, right_center: Pos2, k: &str) -> f32 {
     let g = p.layout_no_wrap(k.into(), FontId::monospace(11.0), TEXT2);
     let r = Rect::from_min_max(pos2(right_center.x - g.size().x - 12.0, right_center.y - 10.0), pos2(right_center.x, right_center.y + 10.0));
     p.rect(r, 4.0, FIELD, Stroke::new(1.0, EDGE), StrokeKind::Inside);
-    p.hline(r.x_range().shrink(3.0), r.bottom() - 1.0, Stroke::new(1.0, EDGE)); // keycap lip
+    p.hline(r.x_range().shrink(3.0), r.bottom() - 1.0, Stroke::new(1.0, EDGE));
     p.galley(r.center() - g.size() / 2.0 - vec2(0.0, 1.0), g, TEXT2);
     r.width()
 }
@@ -1166,7 +1149,6 @@ fn semi() -> FontFamily {
     FontFamily::Name("semi".into())
 }
 
-/// Compact progress for the side card: squares fill by bytes, not files (the file map has one per file).
 fn ledger(ui: &mut Ui, ph: Phase, frac: f32, seal: Option<f32>) -> Rect {
     let (cell, gap, rows) = (8.0, 3.0, 6);
     let w = ui.available_width();
@@ -1183,7 +1165,7 @@ fn ledger(ui: &mut Ui, ph: Phase, frac: f32, seal: Option<f32>) -> Rect {
         let (c, row) = ((i / rows) as f32, (i % rows) as f32);
         let v = (frac * n - i as f32).clamp(0.0, 1.0);
         let col = match ph {
-            Phase::Index => FIELD.lerp_to_gamma(EDGE, (1.0 - (scan - c).abs() / 4.0).max(0.0)), // live scan while indexing
+            Phase::Index => FIELD.lerp_to_gamma(EDGE, (1.0 - (scan - c).abs() / 4.0).max(0.0)),
             Phase::Copy => FIELD.lerp_to_gamma(COPIED, v),
             Phase::Verify => COPIED.lerp_to_gamma(ACCENT, v),
             Phase::Done => match seal {
@@ -1272,7 +1254,6 @@ fn steps_of(what: &str, verify: bool) -> &'static [(Phase, &'static str)] {
     }
 }
 
-/// Step dots; the running step shows its own progress as a ring.
 fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, list: &[(Phase, &str)]) {
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 6.0;
@@ -1288,8 +1269,7 @@ fn steps(ui: &mut Ui, p: &Progress, ph: Phase, running: bool, list: &[(Phase, &s
                 ui.painter().circle_stroke(c, 6.0, Stroke::new(2.0, LINE));
                 let (b, tot) = (p.bytes.load(Relaxed), p.total.load(Relaxed));
                 if ph == Phase::Index || tot == 0 {
-                    // indexing has no total yet: a turning quarter ring
-                    let a = if calm() { 0.0 } else { ui.input(|i| i.time) as f32 * 4.0 };
+                    let a =if calm() { 0.0 } else { ui.input(|i| i.time) as f32 * 4.0 };
                     arc(ui.painter(), c, 6.0, a, a + 1.6, Stroke::new(2.0, ACCENT));
                 } else {
                     let f = (b as f32 / tot as f32).clamp(0.0, 1.0);
@@ -1308,7 +1288,6 @@ fn arc(p: &Painter, c: Pos2, r: f32, from: f32, to: f32, s: Stroke) {
     p.add(Shape::line(pts, s));
 }
 
-/// Big percentage, speed, ETA, counts and the current file.
 fn stats(ui: &mut Ui, p: &Progress, ph: Phase, since: Instant, running: bool) {
     let (b, tot, f, ft) = (p.bytes.load(Relaxed), p.total.load(Relaxed), p.files.load(Relaxed), p.file_total.load(Relaxed));
     let frac = done_frac(p, ph);
@@ -1329,7 +1308,6 @@ fn stats(ui: &mut Ui, p: &Progress, ph: Phase, since: Instant, running: bool) {
                 ui.label(RichText::new("%").monospace().size(16.0).color(MUTED));
                 if running {
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        // many small files are slow per byte: take the longer of the byte and file estimates
                         let fspeed = f as f64 / secs;
                         let by_bytes = if speed > 0.0 { tot.saturating_sub(b) as f64 / speed } else { 0.0 };
                         let by_files = if fspeed > 0.0 { ft.saturating_sub(f) as f64 / fspeed } else { 0.0 };
@@ -1347,8 +1325,6 @@ fn stats(ui: &mut Ui, p: &Progress, ph: Phase, since: Instant, running: bool) {
     }
 }
 
-/// Phase progress: mean of bytes done and files done. Bytes alone sit at 100 % while
-/// thousands of small files are still left; files alone crawl through one big file.
 fn done_frac(p: &Progress, ph: Phase) -> f32 {
     if ph == Phase::Done {
         return 1.0;
@@ -1358,7 +1334,6 @@ fn done_frac(p: &Progress, ph: Phase) -> f32 {
     if ft == 0 { 0.0 } else { (part(b, tot) + part(f as u64, ft as u64)) / 2.0 }
 }
 
-/// Files and bytes per state, live.
 fn tally(p: &Progress) -> [(usize, u64); 6] {
     let mut out = [(0, 0); 6];
     if let (Some(list), Some(state)) = (p.list.get(), p.state.get()) {
@@ -1400,12 +1375,10 @@ fn legend(ui: &mut Ui, tally: &[(usize, u64); 6], known: bool) {
     });
 }
 
-/// One square per file, colored by state, in index order (folder by folder).
-/// Squares shrink down to 2 px; past that the map scrolls. Hover shows the file.
 fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(&mut Ui, usize)) {
     let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
     let (list, states) = (p.list.get(), p.state.get());
-    let n = list.map_or(p.files.load(Relaxed), |l| l.len()); // while indexing: files found so far
+    let n = list.map_or(p.files.load(Relaxed), |l| l.len());
     ui.painter().rect_filled(rect, 6.0, BG);
     if n == 0 {
         return;
@@ -1439,7 +1412,7 @@ fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(
     ui.scope_builder(UiBuilder::new().max_rect(area), |ui| {
         ScrollArea::vertical().id_salt("map").auto_shrink([false, false]).show_viewport(ui, |ui, vp| {
             ui.set_height(rows as f32 * step);
-            let slack = (area.height() - rows as f32 * step).max(0.0) / 2.0; // fits: center vertically
+            let slack = (area.height() - rows as f32 * step).max(0.0) / 2.0;
             let y0 = ((ui.max_rect().top() + slack) * ppp).round() / ppp;
             let r0 = (vp.min.y / step).floor().max(0.0) as usize;
             let r1 = ((vp.max.y / step).ceil() as usize + 1).min(rows);
@@ -1456,7 +1429,6 @@ fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(
                     let mut col = match states {
                         Some(s) => state_look(s[i].load(Relaxed)).0,
                         None if calm() => WAIT,
-                        // indexing: diagonal bands sweep over the files found so far
                         None => WAIT.lerp_to_gamma(EDGE, (((c + r) as f32 * 0.06 - now * 2.5).sin() * 0.5 + 0.5).powi(8)),
                     };
                     if states.is_some() && !calm() {
@@ -1484,11 +1456,10 @@ fn file_map(ui: &mut Ui, size: Vec2, p: &Progress, fl: &mut Flash, tip: &dyn Fn(
         });
     });
     if flashing || states.is_none() {
-        ui.ctx().request_repaint_after(Duration::from_millis(33)); // capped: an uncapped loop steals CPU from the copy
+        ui.ctx().request_repaint_after(Duration::from_millis(33));
     }
 }
 
-/// Causes on the left (click to filter), the affected files on the right. Both lists are virtual: 100k problems stay smooth.
 fn problems_panel(ui: &mut Ui, r: &Report, v: &mut View, h: f32) {
     let w = ui.available_width();
     let lw = (w * 0.42).min(460.0);
@@ -1542,7 +1513,6 @@ fn problems_panel(ui: &mut Ui, r: &Report, v: &mut View, h: f32) {
     });
 }
 
-/// Red only when the destination differs from the source; files that could not be read are a warning.
 fn verdict_color(r: &Report) -> Color32 {
     if r.ok() {
         TEXT
@@ -1553,7 +1523,6 @@ fn verdict_color(r: &Report) -> Color32 {
     }
 }
 
-/// Says outright which files were left out of verification and why.
 fn unverified_note(r: &Report) -> Option<String> {
     let (nf, bf) = r.count(st::FAILED);
     let (nw, bw) = r.count(st::WAITING);
@@ -1563,6 +1532,9 @@ fn unverified_note(r: &Report) -> Option<String> {
     }
     if nw > 0 {
         parts.push(format!("{} {} ({}) were not reached", group(nw as u64), plural(nw, "file", "files"), human(bw)));
+    }
+    if r.skipped > 0 {
+        parts.push(format!("{} {} already in the destination, not copied again but checked by hash", group(r.skipped as u64), plural(r.skipped, "file was", "files were")));
     }
     if !r.extra.is_empty() {
         parts.push(format!("{} extra {} in the destination (not an error)", group(r.extra.len() as u64), plural(r.extra.len(), "file", "files")));
@@ -1584,7 +1556,6 @@ fn open_log(log: Option<&Result<PathBuf, String>>) {
     }
 }
 
-/// Side card: steps, a compact ledger and numbers. Click "Show files" to open the file map. Returns its rect.
 fn progress_card(ui: &mut Ui, p: &Progress, since: Instant, running: bool, list: &[(Phase, &str)], seal: bool) -> (Rect, bool) {
     let ph = *p.phase.lock().unwrap();
     let mut open = false;
@@ -1691,10 +1662,8 @@ fn dur(s: u64) -> String {
     }
 }
 
-// Uses curl.exe (built into Windows 10+) and the /releases/latest redirect.
-
 fn curl(args: &[&str]) -> Result<String, String> {
-    let o = Command::new("curl.exe").args(args).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?; // CREATE_NO_WINDOW
+    let o = Command::new("curl.exe").args(args).creation_flags(0x0800_0000).output().map_err(|e| e.to_string())?;
     if !o.status.success() {
         return Err(String::from_utf8_lossy(&o.stderr).trim().to_string());
     }
@@ -1720,7 +1689,6 @@ fn check_update(u: Arc<Mutex<Upd>>) {
     });
 }
 
-/// Download the latest installer and run it silently (update or repair), then quit.
 fn install(u: Arc<Mutex<Upd>>) {
     *u.lock().unwrap() = Upd::Busy("Downloading installer");
     std::thread::spawn(move || {
@@ -1729,20 +1697,18 @@ fn install(u: Arc<Mutex<Upd>>) {
         let r = curl(&["-sSLf", "-o", &f.to_string_lossy(), &url])
             .and_then(|_| Command::new(&f).args(["/SILENT", "/SUPPRESSMSGBOXES", "/NORESTART"]).spawn().map_err(|e| e.to_string()));
         match r {
-            Ok(_) => std::process::exit(0), // installer replaces files and relaunches the app
+            Ok(_) => std::process::exit(0),
             Err(e) => *u.lock().unwrap() = Upd::Err(e),
         }
     });
 }
 
-/// Installed via setup (uninstaller next to exe) rather than run portable.
 fn installed() -> bool {
     std::env::current_exe().ok().and_then(|e| e.parent().map(|d| d.join("unins000.exe").exists())).unwrap_or(false)
 }
 
 fn style(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
-    // reversed preference order: each hit goes to the front, so the last found wins
     for (name, file, fam) in [("ui", "segoeui.ttf", FontFamily::Proportional), ("consolas", "consola.ttf", FontFamily::Monospace), ("cascadia", "CascadiaMono.ttf", FontFamily::Monospace)] {
         if let Ok(b) = std::fs::read(format!("C:\\Windows\\Fonts\\{file}")) {
             fonts.font_data.insert(name.into(), Arc::new(egui::FontData::from_owned(b)));
@@ -1773,7 +1739,7 @@ fn style(ctx: &egui::Context) {
         let v = &mut s.visuals;
         v.panel_fill = BG;
         v.window_fill = SURFACE;
-        v.extreme_bg_color = FIELD; // text edit background
+        v.extreme_bg_color = FIELD;
         v.override_text_color = None;
         v.selection.bg_fill = ACCENT.gamma_multiply(0.35);
         v.selection.stroke = Stroke::new(1.0, ACCENT);
@@ -1812,7 +1778,6 @@ fn main() -> eframe::Result {
             style(&cc.egui_ctx);
             let upd = Arc::new(Mutex::new(Upd::Idle));
             check_update(upd.clone());
-            // paths passed on the command line (Explorer "Send to") start selected
             let sel: Vec<Entry> = std::env::args_os().skip(1).filter_map(|a| entry(std::path::absolute(a).ok()?)).collect();
             let mut br = Browser::new(cc.egui_ctx.clone());
             if let Some(e) = sel.first() {
@@ -1831,6 +1796,7 @@ fn main() -> eframe::Result {
                 rpath: String::new(),
                 threads: 0,
                 verify: true,
+                resume: false,
                 progress: Arc::new(Progress::default()),
                 job: None,
                 what: "copy",

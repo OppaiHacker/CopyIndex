@@ -28,6 +28,8 @@ Every run writes a folder to `Desktop\CopyIndex\<date time> copy` (or `verify`):
 | `hashes.b3` | The hashes in `b3sum` format: run `b3sum --check hashes.b3` in the destination folder |
 | `problems.txt` | Every problem, one per line, and files found only in the destination |
 
+**Copy only what is missing** (`--resume`) continues an earlier copy into the same destination. CopyIndex indexes the sources and the destination. A file that is already in the destination with the same size is not copied again, but its source is hashed. Missing files and files with a different size are copied. At the end the whole destination is indexed and every file is compared by size and BLAKE3 hash, including the files that were skipped.
+
 **Verify again** reads the destination again and compares it with the hashes of a run, so a copy can be checked days later. In the app, use **Verify again** after a run, or **Check an earlier copy from its log folder**.
 
 ## Destinations
@@ -69,13 +71,14 @@ New drives, including BitLocker drives after unlocking, appear in the list autom
 ### Command line
 
 ```
-copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify]
+copyindex <SOURCE>... <DEST> [-j THREADS] [--no-verify] [--resume]
 copyindex --verify <LOG FOLDER> <DEST> [-j THREADS]
 ```
 
 ```
 copyindex C:\Data D:\Photos E:\Backup
 copyindex C:\Data \\nas\backup -j 8
+copyindex C:\Data E:\Backup --resume
 copyindex C:\Data sftp://user@host/srv/backup?key=C:\Users\me\.ssh\id_ed25519
 copyindex --verify "%USERPROFILE%\Desktop\CopyIndex\2026-12-17 14-30-05 copy" E:\Backup
 ```
@@ -97,3 +100,14 @@ iscc /DMyVersion=X.Y.Z installer\copyindex.iss
 ```
 
 Releases are built by GitHub Actions. Bump `version` in `Cargo.toml` and push a `vX.Y.Z` tag.
+
+## License
+
+Copyright © Oppai Hacker. Licensed under [CC BY-NC-SA 4.0](LICENSE).
+
+- You may use, modify and share CopyIndex, and publish your own versions.
+- You must credit the original author and link to this repository.
+- Your versions must be released under the same license, with source available.
+- You may not sell it or make money from it, including any modified version.
+
+Additional permission: companies and other organizations may use CopyIndex internally, for example to copy and verify their own files. This does not allow selling CopyIndex, charging for it, or offering it as a paid service.
